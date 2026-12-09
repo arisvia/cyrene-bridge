@@ -83,3 +83,28 @@ func TestValidateRejectsPathInOrigin(t *testing.T) {
 		t.Fatal("expected an error for an origin with a path")
 	}
 }
+
+// The listener must stay on loopback: real-client-IP detection trusts
+// CF-Connecting-IP / X-Forwarded-For, which is only safe because cloudflared
+// overwrites them on its way back into 127.0.0.1.
+func TestValidateRejectsNonLoopbackHost(t *testing.T) {
+	for _, host := range []string{"0.0.0.0", "192.168.1.10", "::", "example.com"} {
+		c := &Config{
+			Host: host, Port: 20130, DataDir: t.TempDir(), PairingWindow: 600_000_000_000,
+		}
+		if err := c.Validate(); err == nil {
+			t.Errorf("-host %q was accepted; the listener must stay on loopback", host)
+		}
+	}
+}
+
+func TestValidateAcceptsLoopbackHosts(t *testing.T) {
+	for _, host := range []string{"127.0.0.1", "::1", "localhost", "127.0.0.2"} {
+		c := &Config{
+			Host: host, Port: 20130, DataDir: t.TempDir(), PairingWindow: 600_000_000_000,
+		}
+		if err := c.Validate(); err != nil {
+			t.Errorf("-host %q was rejected: %v", host, err)
+		}
+	}
+}

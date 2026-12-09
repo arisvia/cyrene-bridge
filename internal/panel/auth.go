@@ -34,10 +34,12 @@ const (
 	argonKeyLen     = 32
 	passwordFile    = "panel.password"
 	secretKeyFile   = "secret.key"
-	loginMaxPerIP   = 5
-	loginWindow     = 5 * time.Minute
 	lockoutBase     = 2 * time.Second
+	lockoutMax      = 15 * time.Minute
 	maxSessionBytes = 512
+	// loginStateTTL is how long an idle address is remembered. It only bounds
+	// memory; the failure count itself is never reset by the passage of time.
+	loginStateTTL = 24 * time.Hour
 )
 
 // Auth owns the panel password, the HMAC session key and login throttling.
@@ -50,8 +52,9 @@ type Auth struct {
 	hash        []byte
 	key         []byte
 
-	// loginFailures counts failed attempts per client IP for exponential
-	// backoff: the Nth failure from one address costs lockoutBase * 2^(N-1).
+	// loginFailures counts consecutive failed attempts per client IP for
+	// exponential backoff: the Nth failure from one address costs
+	// lockoutBase * 2^(N-1), capped at lockoutMax.
 	loginMu       sync.Mutex
 	loginFailures map[string]*loginState
 }
@@ -59,7 +62,7 @@ type Auth struct {
 type loginState struct {
 	failures    int
 	lockedUntil time.Time
-	windowEnd   time.Time
+	lastFailure time.Time
 }
 
 // NewAuth loads or creates the panel credentials in dataDir.
@@ -210,7 +213,12 @@ func (a *Auth) validateSession(token string) (csrf string, ok bool) {
 // ---------------------------------------------------------------- throttle
 
 // loginAllowed reports whether this address may attempt a login now, and how
-// long to wait otherwise. It also applies exponential backoff per address.
+// long to wait otherwise.
+//
+// The failure count is cumulative and never resets on its own: a window that
+// lapses no longer wipes the count, because that would let an attacker retry
+// forever at a few guesses per window, which is no protection at all for a
+// weak -password. The count is cleared only by a successful sign-in.
 func (a *Auth) loginAllowed(ip string) (bool, time.Duration) {
 	a.loginMu.Lock()
 	defer a.loginMu.Unlock()
@@ -219,37 +227,39 @@ func (a *Auth) loginAllowed(ip string) (bool, time.Duration) {
 	if !ok {
 		return true, 0
 	}
-	if now.After(st.windowEnd) {
-		// The counting window lapsed: start over.
-		delete(a.loginFailures, ip)
-		return true, 0
-	}
 	if now.Before(st.lockedUntil) {
 		return false, st.lockedUntil.Sub(now)
-	}
-	if st.failures >= loginMaxPerIP {
-		return false, lockoutBase * time.Duration(1<<(loginMaxPerIP-1))
 	}
 	return true, 0
 }
 
-// recordLoginFailure applies exponential backoff: the Nth failure costs
-// lockoutBase * 2^(N-1), capped at 5 minutes.
+// recordLoginFailure applies exponential backoff: the Nth consecutive failure
+// from one address costs lockoutBase * 2^(N-1), capped at lockoutMax.
 func (a *Auth) recordLoginFailure(ip string) {
 	a.loginMu.Lock()
 	defer a.loginMu.Unlock()
 	now := time.Now()
 	st, ok := a.loginFailures[ip]
-	if !ok || now.After(st.windowEnd) {
-		st = &loginState{windowEnd: now.Add(loginWindow)}
+	if !ok {
+		st = &loginState{}
 		a.loginFailures[ip] = st
 	}
 	st.failures++
-	shift := st.failures - 1
-	if shift > 7 {
-		shift = 7
+	st.lastFailure = now
+	st.lockedUntil = now.Add(lockoutFor(st.failures))
+}
+
+// lockoutFor returns the wait after n consecutive failures.
+func lockoutFor(n int) time.Duration {
+	shift := n - 1
+	if shift < 0 {
+		shift = 0
 	}
-	st.lockedUntil = now.Add(lockoutBase * time.Duration(1<<shift))
+	d := lockoutBase * time.Duration(1<<shift)
+	if d > lockoutMax || d <= 0 {
+		return lockoutMax
+	}
+	return d
 }
 
 // clearLoginFailures forgets an address after a successful login.
@@ -259,13 +269,13 @@ func (a *Auth) clearLoginFailures(ip string) {
 	a.loginMu.Unlock()
 }
 
-// SweepLogins drops stale throttle entries.
+// SweepLogins drops entries for addresses that have been quiet for a day.
 func (a *Auth) SweepLogins() {
 	a.loginMu.Lock()
 	defer a.loginMu.Unlock()
-	now := time.Now()
+	cutoff := time.Now().Add(-loginStateTTL)
 	for ip, st := range a.loginFailures {
-		if now.After(st.windowEnd) && now.After(st.lockedUntil) {
+		if st.lastFailure.Before(cutoff) {
 			delete(a.loginFailures, ip)
 		}
 	}

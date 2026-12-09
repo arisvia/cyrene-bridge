@@ -88,6 +88,17 @@ func (c *Config) Validate() error {
 	if strings.TrimSpace(c.DataDir) == "" {
 		return errors.New("-data-dir must not be empty")
 	}
+	// The listener must stay on loopback. Real-client-IP detection reads
+	// CF-Connecting-IP / X-Forwarded-For, and those headers are only trustworthy
+	// because cloudflared overwrites them on its way back into 127.0.0.1. On a
+	// LAN-reachable listener anyone could forge them, which would let a caller
+	// make a pairing request look like it came from this machine
+	// (docs/SECURITY.md §2.1).
+	if ip := net.ParseIP(strings.TrimSpace(c.Host)); ip == nil || !ip.IsLoopback() {
+		if !strings.EqualFold(strings.TrimSpace(c.Host), "localhost") {
+			return fmt.Errorf("-host %q is not a loopback address; bind to 127.0.0.1 and let cloudflared dial in", c.Host)
+		}
+	}
 	abs, err := filepath.Abs(c.DataDir)
 	if err != nil {
 		return fmt.Errorf("resolve -data-dir: %w", err)

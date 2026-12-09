@@ -62,9 +62,23 @@ M1 交付时的验证是自测脚本（81 项）+ `go test` + Inspector 握手�
 
 两个审查者逐条验证第一轮的修复，并寻找新引入的问题。
 
-- **C-1 / H-1 … H-6 / M-1 … M-6 / P0-1 / P0-2**：全部确认修复有效。
-- **新引入问题**：无高危。已就地修掉的小项见下。
-- **仍存在的问题**：见「未修复项」。
+**确认有效**：面板会话（令牌无法伪造或延长、cookie 属性、CSRF 绑定、Origin 精确匹配）、
+全局 Host 白名单、连接身份派生、`ConsumeApprovedPending` 的原子性、`ClosePairingWindow`、
+`RevokeClient` 的级联清理、`ClientIP` 校验、限速上限、各端点的 body 上限、`Policy` 的 JSON tag。
+
+**复审发现并已修复**：
+
+| # | 问题 | 修复 |
+|---|---|---|
+| R-1 | **git alias 可导致任意命令执行**：`hardenedGitArgs` 覆盖了 `core.fsmonitor`/`hooksPath`/`sshCommand`/`pager`，但没覆盖 `alias.*`；以 `!` 开头的 alias 通过 shell 执行，而 git 在任何其他设置之前先展开 alias | 对本包调用的三个子命令加 `-c alias.<cmd>=`；新增 `git_test.go`，用真实恶意仓库验证 `fsmonitor` 与 alias 都不执行 |
+| R-2 | `-c include.path=` 让 git 直接 fatal（"relative config includes must come from files"），**工具实际不可用**；且它对多值配置项只覆盖一个值，本来就不是边界 | 删除该参数，注释说明为什么不用它 |
+| R-3 | 登录退避的窗口一过期就清零失败计数 → 对弱 `-password` 等于无速率限制（每 5 分钟可无限重试） | 失败计数改为累计，只有成功登录才清零；退避上限 15 分钟；新增 `auth_test.go` 验证计数不因时间流逝而重置 |
+| R-4 | `Broadcaster.Close()` 没有终止语义：停机窗口内到达的 `GET /api/events` 仍能拿到一个永不被关闭的 channel，把 `Shutdown` 拖到超时 | 加 `closed` 标志，`Close` 后 `Subscribe` 返回 nil；新增 `events_test.go`（含并发交错与 `-race`） |
+| R-5 | `ValidRedirectURI` 用 `u.Path[3:]` 硬编码偏移，与前缀判断耦合；`RawPath` 判定过严，会拒绝 `%2D`（`-`）这类语义等价的合法回调 | 从实际匹配到的前缀切片；只拒绝改变分隔符语义的 `%2F`/`%5C`；测试补 8 个用例 |
+| R-6 | `ApprovePairing` 可重复批准同一配对码，第二次会重置 3 分钟取码窗口 | 加 `approved = 0` 条件，二次批准返回 404 |
+| R-7 | 自测脚本的 Windows 路径泄漏断言 `\\\\` 实际匹配两个字面反斜杠，对真实路径恒为"未泄漏"（漏报） | 修正正则，并新增一条"检测器对已知坏输入必须触发"的自检 |
+| R-8 | `-host` 允许非 loopback：一旦绑定到 LAN，代理头可被伪造，配对请求能伪装成本机来源 | `Validate()` 拒绝非 loopback 的 `-host` |
+| R-9 | 死代码：`joinWorkspace`、`InsertCode`、`mcpserver.HostAllowlist`（已被全局中间件取代） | 删除；面板的裸 SQL 收进 `store.PendingKeyForRequest` |
 
 ## 未修复项（已记录，留给后续里程碑）
 
@@ -73,10 +87,10 @@ M1 交付时的验证是自测脚本（81 项）+ `go test` + Inspector 握手�
 | P1-1 | `ListConnections` 的 `first_seen` / `last_seen` 由 `expires_at` 反推，refresh 延长后语义失真 | M2 加 `created_at` 列 |
 | P2-3 / P2-4 | access + refresh 分两次插入，非原子；失败时可能留下孤儿 access token | M2 合并为单事务 |
 | P2-5 | `client_secret_post` 与 Basic Auth 的分派不严格，元数据未声明 `client_secret_basic`；该分支零测试 | M2 补测试并按注册方法分派 |
-| P2-6 | `ApprovePairing` 可重复批准同一配对码（TTL 被再次重置） | M2 加 `approved = 0` 条件 |
 | P2-9 | `handleStatus` 对每个连接重复查询策略（N+1） | M2 用单条 JOIN |
-| P3-1 | 若干未使用的导出符号（`CountConnections`、`joinWorkspace`、`config.ApprovalWait`） | 随 M2/M3 清理 |
-| — | `git.go` 的 `safe.directory=*` 放宽了 git 所有权检查 | 保留：`workspace_status` 需要在非仓库属主下工作；M4 引入 `git_exec` 前用真实仓库复核三项 `-c` 是否够用 |
+| P3-1 | 未使用的导出符号（`CountConnections`、`config.ApprovalWait`） | 随 M2/M3 清理 |
+| — | `git.go` 的 `safe.directory=*` 放宽了 git 所有权检查 | 保留：`workspace_status` 需要在非仓库属主下工作。执行向量已由 `-c` 列表逐个关闭并有测试覆盖；M4 引入 `git_exec` 时必须重新核对新增子命令的 alias 与 `-c` 覆盖 |
+| — | 限速桶在 8192 个 key 全未过期时会淘汰最接近过期的桶，可被大量源 IP 稀释 | 全局限速（`register-global`）用固定 key 不受影响；M2 给全局 key 加保护 |
 
 ## 复现审查
 
