@@ -9,19 +9,24 @@
 // https://bridge.zzkaho.cloud to drive the real cloudflared path.
 //
 // localBaseURL is where the panel API is exercised. The panel is loopback-only
-// by design, so when baseURL is public this must point at the local listener
-// (default http://127.0.0.1:20130) and the script verifies that the public
-// origin refuses the same calls with 401.
+// by design, so when baseURL is public this must point at the local listener.
+// When baseURL is itself a loopback address, localBaseURL defaults to the same
+// address; the script then verifies that a request carrying a proxy header is
+// still refused with 401. When baseURL is public, localBaseURL defaults to
+// http://127.0.0.1:20130 and the script additionally verifies that the public
+// origin refuses the panel entirely.
 
 import { createHash, randomBytes } from 'node:crypto';
 import { request as httpRequest } from 'node:http';
 
 const BASE = (process.argv[2] || 'http://127.0.0.1:20130').replace(/\/+$/, '');
-const LOCAL = (process.argv[3] || 'http://127.0.0.1:20130').replace(/\/+$/, '');
+const baseIsLoopback = /^(https?:\/\/)(127\.0\.0\.1|localhost|\[::1\])(:|$)/i.test(BASE);
+const LOCAL = (process.argv[3] || (baseIsLoopback ? BASE : 'http://127.0.0.1:20130')).replace(/\/+$/, '');
 const SPLIT = BASE !== LOCAL;
 const REDIRECT = 'https://oauth-redirect.googleusercontent.com/r/selftest';
 
 let passed = 0;
+let skipped = 0;
 const failures = [];
 
 function ok(name, cond, detail = '') {
@@ -32,6 +37,14 @@ function ok(name, cond, detail = '') {
     failures.push(name);
     console.log(`  \x1b[31mFAIL\x1b[0m ${name}${detail ? ' — ' + detail : ''}`);
   }
+}
+
+// skip records a case that was not run. It never counts as a pass, and the
+// summary calls it out, so a green run with skips cannot be mistaken for full
+// coverage.
+function skip(name, why) {
+  skipped++;
+  console.log(`  \x1b[33mSKIP\x1b[0m ${name} — ${why}`);
 }
 
 function section(title) {
@@ -52,18 +65,68 @@ async function req(path, init = {}) {
   return { status: res.status, headers: res.headers, text, json };
 }
 
-// panelReq always dials the local listener: the panel API is loopback-only by
-// design, so it is never reachable through the public origin.
-async function panelReq(path, init = {}) {
+// The panel requires a password-backed session plus, on writes, a CSRF token
+// and an exact same-origin Origin header. panelReq signs in once and replays
+// the session cookies; it always dials the local listener because the panel
+// is loopback-only by design and never reachable through the public origin.
+const PANEL_PASSWORD = process.env.SELFTEST_PANEL_PASSWORD || '';
+const ORIGIN = new URL(LOCAL).origin;
+const jar = new Map();
+let csrfToken = '';
+
+function cookieHeader() {
+  return [...jar.entries()].map(([k, v]) => `${k}=${v}`).join('; ');
+}
+
+function absorbCookies(res) {
+  for (const c of res.headers.getSetCookie?.() || []) {
+    const [pair] = c.split(';');
+    const i = pair.indexOf('=');
+    if (i > 0) jar.set(pair.slice(0, i).trim(), pair.slice(i + 1).trim());
+  }
+}
+
+// panelRaw sends a request exactly as given, without session cookies or CSRF,
+// for the negative cases.
+async function panelRaw(path, init = {}) {
   const res = await fetch(LOCAL + path, { redirect: 'manual', ...init });
   const text = await res.text();
   let json = null;
-  try {
-    json = JSON.parse(text);
-  } catch {
-    /* not JSON */
-  }
+  try { json = JSON.parse(text); } catch { /* not JSON */ }
   return { status: res.status, headers: res.headers, text, json };
+}
+
+async function panelReq(path, init = {}) {
+  const headers = { ...(init.headers || {}) };
+  if (jar.size) headers.Cookie = cookieHeader();
+  if (init.method && init.method !== 'GET') {
+    headers['X-CSRF-Token'] = csrfToken;
+    headers.Origin = ORIGIN;
+  }
+  const res = await fetch(LOCAL + path, { redirect: 'manual', ...init, headers });
+  absorbCookies(res);
+  const text = await res.text();
+  let json = null;
+  try { json = JSON.parse(text); } catch { /* not JSON */ }
+  return { status: res.status, headers: res.headers, text, json };
+}
+
+// panelPost is the usual write: JSON body with CSRF and Origin attached.
+const panelPost = (obj) => ({
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify(obj),
+});
+
+async function panelLogin() {
+  const r = await panelRaw('/api/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ password: PANEL_PASSWORD }),
+  });
+  absorbCookies(r);
+  if (r.status === 200) csrfToken = r.json?.csrf_token || '';
+  return r;
 }
 
 // rawPost sends a POST with an arbitrary Host header, which fetch() forbids.
@@ -120,6 +183,49 @@ const pairingCodeFrom = (html) => (html.match(/<code>([0-9a-f]{48})<\/code>/) ||
 
 async function main() {
   console.log(`Cyrene Bridge M1 self-test → ${BASE}`);
+
+  // ------------------------------------------------------- panel sign-in
+  section('0. Panel authentication');
+  if (!PANEL_PASSWORD) {
+    // Without the password every later panel call fails, so stop now with a
+    // clear message instead of a wall of 401s.
+    console.error('\nSELFTEST_PANEL_PASSWORD is required: the panel needs a session.');
+    process.exit(2);
+  }
+  // Loopback is a precondition, not an authorisation: without a session every
+  // /api/* route must be refused, even from this machine.
+  const noSession = await panelRaw('/api/status');
+  ok('an unauthenticated request to /api/status is refused with 401',
+    noSession.status === 401, `got ${noSession.status}`);
+  const noSessionWrite = await panelRaw('/api/pairing/open', panelPost({}));
+  ok('an unauthenticated request to /api/pairing/open is refused with 401',
+    noSessionWrite.status === 401, `got ${noSessionWrite.status}`);
+  const login = await panelLogin();
+  ok('sign-in succeeds with the panel password', login.status === 200,
+    `got ${login.status} ${login.text.slice(0, 80)}`);
+
+  // A valid session without the CSRF header, or with a cross-site Origin, is
+  // still refused on writes.
+  const csrfMissing = await fetch(LOCAL + '/api/pairing/close', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: cookieHeader(), Origin: ORIGIN },
+    body: '{}',
+  });
+  ok('a session without the CSRF header is refused on writes with 403',
+    csrfMissing.status === 403, `got ${csrfMissing.status}`);
+  const crossOrigin = await fetch(LOCAL + '/api/pairing/close', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json', Cookie: cookieHeader(),
+      'X-CSRF-Token': csrfToken, Origin: 'http://localhost:3000',
+    },
+    body: '{}',
+  });
+  ok('a cross-site Origin is refused on writes with 403', crossOrigin.status === 403,
+    `got ${crossOrigin.status}`);
+  const reboundHost = await rawPost(LOCAL, '/api/status', 'evil.example:' + new URL(LOCAL).port, '{}');
+  ok('a rebound Host header is refused on /api/* with 421', reboundHost.status === 421,
+    `got ${reboundHost.status}`);
 
   // ------------------------------------------------------------ discovery
   section('1. Discovery');
@@ -197,8 +303,20 @@ async function main() {
   const closed = await req('/oauth/authorize?' + authorizeQuery);
   ok('authorize answers 200 with an informational page', closed.status === 200, `got ${closed.status}`);
   ok('closed page shows no pairing code', pairingCodeFrom(closed.text) === null);
-  ok('closed page leaks no version or workspace data',
-    !/cyrene-bridge v|version|workspace_count|\.sqlite/i.test(closed.text));
+  // Assert the shape rather than a list of words: the page must carry no
+  // pairing code, no <code> block, and nothing that looks like a path or a
+  // version string.
+  const pathRe = /[A-Za-z]:\\/;   // one literal backslash, as HTML shows it
+  const versionRe = /\bv?\d+\.\d+\.\d+/;
+  // Guard against writing a regex that can never match: these must fire on
+  // known-bad strings, otherwise the assertion below would always pass.
+  ok('the leak detectors actually fire on known-bad input',
+    pathRe.test('C:\\Users\\me\\proj') && versionRe.test('0.1.0-m1'),
+    'detector regex is broken');
+  ok('closed page leaks no pairing code, path or version',
+    !/<code>/i.test(closed.text) && !/[0-9a-f]{48}/.test(closed.text) &&
+    !pathRe.test(closed.text) && !versionRe.test(closed.text),
+    closed.text.slice(0, 200));
 
   const statusClosed = await panelReq('/api/status');
   ok('no pending pairing was created while closed',
@@ -207,7 +325,7 @@ async function main() {
 
   // ------------------------------------------------------------- pairing
   section('5. Pairing flow');
-  const open = await panelReq('/api/pairing/open', jsonPost({}));
+  const open = await panelReq('/api/pairing/open', panelPost({}));
   ok('pairing window opens from the panel', open.status === 200 && open.json?.open === true);
 
   const waiting = await req('/oauth/authorize?' + authorizeQuery);
@@ -222,13 +340,14 @@ async function main() {
   ok('one pending pairing is listed', (pending.json?.pairings || []).length === 1);
   const pendingRow = pending.json?.pairings?.[0];
   ok('pending row exposes client_name / client_ip / redirect_uri for review',
-    pendingRow?.redirect_uri === REDIRECT && typeof pendingRow?.client_ip === 'string' && pendingRow?.client_name === 'M1 self-test',
+    pendingRow?.redirect_uri === REDIRECT && pendingRow?.client_ip?.length > 0 &&
+    pendingRow?.client_name === 'M1 self-test',
     JSON.stringify(pendingRow));
 
-  const wrongCode = await panelReq('/api/pairing/approve', jsonPost({ code: 'a'.repeat(48) }));
+  const wrongCode = await panelReq('/api/pairing/approve', panelPost({ code: 'a'.repeat(48) }));
   ok('approving a wrong pairing code fails', wrongCode.status === 404, `got ${wrongCode.status}`);
 
-  const approve = await panelReq('/api/pairing/approve', jsonPost({ code: pairingCode }));
+  const approve = await panelReq('/api/pairing/approve', panelPost({ code: pairingCode }));
   ok('approving the pairing code succeeds', approve.status === 200 && approve.json?.approved === true);
 
   // The waiting page polls with ?pair=<code>; once approved it redirects.
@@ -242,8 +361,12 @@ async function main() {
   const code = redirect.searchParams.get('code');
   ok('redirect carries an authorization code', !!code);
 
+  // A second poll must not mint a second code. Assert the exact shape: the
+  // closed page, with no pairing code on it.
   const replayPage = await req('/oauth/authorize?pair=' + pairingCode);
-  ok('a pairing code cannot be polled twice for a second code', replayPage.status !== 302, `got ${replayPage.status}`);
+  ok('a pairing code cannot be polled twice for a second code',
+    replayPage.status === 200 && pairingCodeFrom(replayPage.text) === null,
+    `status ${replayPage.status}`);
 
   // --------------------------------------------------------------- token
   section('6. Token endpoint');
@@ -323,15 +446,31 @@ async function main() {
   section('10. Explicit grant');
   const wsPath = process.env.SELFTEST_WORKSPACE;
   if (!wsPath) {
-    console.log('  \x1b[33mSKIP\x1b[0m no SELFTEST_WORKSPACE set; skipping the granted-call case');
+    // This section proves the core acceptance criterion: an explicitly granted
+    // connection can call a tool. Skipping it silently would report a green
+    // run with that unproven.
+    skip('explicit grant + successful tools/call', 'set SELFTEST_WORKSPACE to a project directory');
   } else {
-    const addWs = await panelReq('/api/workspaces', jsonPost({ id: 'selftest', path: wsPath, is_default: true }));
+    const addWs = await panelReq('/api/workspaces', panelPost({ id: 'selftest', path: wsPath, is_default: true }));
     ok('workspace registered', addWs.status === 200, `${addWs.status} ${addWs.text.slice(0, 120)}`);
 
-    const grant = await panelReq('/api/policies/grant', jsonPost({
+    const grant = await panelReq('/api/policies/grant', panelPost({
       connection_id: connId, workspace_id: 'selftest', permission: 'read', decision: 'allow',
     }));
     ok('read permission granted explicitly', grant.status === 200 && grant.json?.granted === true);
+
+    // The panel reads /api/status to render the grant UI. A field-name
+    // mismatch here once made every workspace show as "not granted" while the
+    // database said otherwise, and nothing else caught it.
+    const afterGrant = await panelReq('/api/status');
+    const row = (afterGrant.json?.policies?.[connId] || [])[0];
+    ok('the grant is visible to the panel as snake_case fields',
+      row?.workspace_id === 'selftest' && row?.read === 'allow' && typeof row?.revision === 'number' &&
+      typeof row?.granted_at === 'number',
+      JSON.stringify(row));
+    ok('the grant shows every other permission key as deny',
+      row?.write === 'deny' && row?.delete === 'deny' && row?.push === 'deny' && row?.command === 'deny',
+      JSON.stringify(row));
 
     const allowed = await mcp(access, 'tools/call', { name: 'workspace_status', arguments: {} }, 4);
     ok('granted tools/call succeeds', allowed.status === 200 && allowed.json?.result?.isError !== true,
@@ -343,12 +482,12 @@ async function main() {
     ok('result lists the granted workspace', parsed?.workspaces?.some((w) => w.id === 'selftest'), body.slice(0, 200));
     ok('result carries no structuredContent', allowed.json?.result?.structuredContent === undefined);
 
-    const other = await panelReq('/api/policies/grant', jsonPost({
+    const other = await panelReq('/api/policies/grant', panelPost({
       connection_id: connId, workspace_id: 'selftest', permission: 'command', decision: 'allow',
     }));
     ok('command permission cannot be granted in M1', other.status === 400, `got ${other.status}`);
 
-    const revoke = await panelReq('/api/policies/revoke', jsonPost({ connection_id: connId, workspace_id: 'selftest' }));
+    const revoke = await panelReq('/api/policies/revoke', panelPost({ connection_id: connId, workspace_id: 'selftest' }));
     ok('grant can be revoked', revoke.status === 200);
     const afterRevoke = await mcp(access, 'tools/call', { name: 'workspace_status', arguments: {} }, 5);
     ok('after revocation the call is refused again', afterRevoke.json?.result?.isError === true,
@@ -375,7 +514,7 @@ async function main() {
   section('11b. Secrets are stored as hashes');
   const dbPath = process.env.SELFTEST_DB;
   if (!dbPath) {
-    console.log('  \x1b[33mSKIP\x1b[0m no SELFTEST_DB set; skipping the at-rest hash check');
+    skip('secrets are stored as hashes', 'set SELFTEST_DB to the state directory data.sqlite');
   } else {
     const { DatabaseSync } = await import('node:sqlite');
     const db = new DatabaseSync(dbPath, { readOnly: true });
@@ -396,24 +535,32 @@ async function main() {
     }
     ok('no plaintext token, code or pairing code is in the database', leaked.length === 0, leaked.join(','));
     ok('every stored secret is a 64-hex SHA-256 digest', nonHash.length === 0, nonHash.join(','));
-    const auditRows = db.prepare('SELECT args_summary FROM audit').all().map((r) => r.args_summary).join(' ');
-    ok('the audit log holds summaries only, no file contents or prompts',
-      !auditRows.includes('\n') && auditRows.length < 400, auditRows.slice(0, 120));
+    const auditRows = db.prepare('SELECT args_summary FROM audit').all().map((r) => r.args_summary);
+    // The M1 tool writes "{}" or "workspaces=N". A real leak would be a long
+    // value or one containing file content, so compare against the known
+    // shapes instead of a vague length bound.
+    ok('every audit summary is a short shape, not file content',
+      auditRows.length > 0 && auditRows.every((s) => /^\{\}$|^workspaces=\d+$/.test(s)),
+      JSON.stringify(auditRows.slice(0, 5)));
     db.close();
   }
 
   // ------------------------------------------------------- rate limiting
   section('12. Rate limiting');
-  await panelReq('/api/pairing/open', jsonPost({}));
+  await panelReq('/api/pairing/open', panelPost({}));
   let got429 = false;
   let lastStatus = 0;
-  for (let i = 0; i < 8; i++) {
+  let attempts = 0;
+  // Well clear of the 5-per-10-minutes limit, so a looser limit is caught
+  // rather than slipped past by a loop that happens to end at the boundary.
+  for (let i = 0; i < 20; i++) {
+    attempts++;
     const r = await req('/oauth/authorize?' + authorizeQuery);
     lastStatus = r.status;
     if (r.status === 429) { got429 = true; break; }
   }
-  ok('hammering /oauth/authorize yields 429', got429, `last status ${lastStatus}`);
-  await panelReq('/api/pairing/close', jsonPost({}));
+  ok('hammering /oauth/authorize yields 429', got429, `last status ${lastStatus} after ${attempts} tries`);
+  await panelReq('/api/pairing/close', panelPost({}));
 
   // ------------------------------------------------------------ panel ACL
   section('13. Panel is loopback-only');
@@ -427,6 +574,19 @@ async function main() {
   const proxiedPanel = await panelReq('/', { headers: { 'X-Forwarded-For': '203.0.113.7' } });
   ok('a request carrying X-Forwarded-For to the panel HTML is rejected with 401',
     proxiedPanel.status === 401, `got ${proxiedPanel.status}`);
+  // The DNS-rebinding attack: a page on evil.example resolves to 127.0.0.1, so
+  // the socket peer is loopback and no proxy header is present. The Host
+  // allowlist is what has to stop it, on every path.
+  const port = new URL(LOCAL).port;
+  const reboundStatus = await rawPost(LOCAL, '/api/status', `evil.example:${port}`, '{}');
+  ok('DNS rebinding cannot read /api/status (421)', reboundStatus.status === 421,
+    `got ${reboundStatus.status}`);
+  const reboundWrite = await rawPost(LOCAL, '/api/pairing/open', `evil.example:${port}`, '{}');
+  ok('DNS rebinding cannot open the pairing window (421)', reboundWrite.status === 421,
+    `got ${reboundWrite.status}`);
+  const reboundOauth = await rawPost(LOCAL, '/oauth/token', `evil.example:${port}`, '{}');
+  ok('DNS rebinding cannot reach /oauth/token (421)', reboundOauth.status === 421,
+    `got ${reboundOauth.status}`);
   if (SPLIT) {
     // The real thing: the public origin must refuse the panel entirely.
     const publicStatus = await req('/api/status');
@@ -438,21 +598,29 @@ async function main() {
     const publicPairing = await req('/api/pairing/open', jsonPost({}));
     ok('the public origin cannot open the pairing window', publicPairing.status === 401,
       `got ${publicPairing.status}`);
+    const publicLogin = await req('/api/login', jsonPost({ password: PANEL_PASSWORD }));
+    ok('the public origin cannot sign in to the panel', publicLogin.status === 401,
+      `got ${publicLogin.status}`);
   }
 
   // ------------------------------------------------------------- cleanup
   section('14. Revocation');
-  const revokeConn = await panelReq('/api/connections/revoke', jsonPost({ connection_id: connId }));
+  const revokeConn = await panelReq('/api/connections/revoke', panelPost({ connection_id: connId }));
   ok('connection revoked', revokeConn.status === 200 && revokeConn.json?.revoked === true);
   const afterRevoke = await mcp(access, 'tools/list', {}, 6);
   ok('revoked access token is rejected', afterRevoke.status === 401, `got ${afterRevoke.status}`);
 
   // ---------------------------------------------------------------- done
-  console.log(`\n${passed} passed, ${failures.length} failed`);
+  console.log(`\n${passed} passed, ${failures.length} failed, ${skipped} skipped`);
   if (failures.length) {
     console.log('\x1b[31mFailures:\x1b[0m');
     for (const f of failures) console.log('  - ' + f);
     process.exit(1);
+  }
+  if (skipped > 0 && !process.env.SELFTEST_ALLOW_SKIPS) {
+    console.log(`\x1b[33m${skipped} case(s) were skipped, so this run is not full coverage.\x1b[0m`);
+    console.log('Set the variables named above, or SELFTEST_ALLOW_SKIPS=1 to accept a partial run.');
+    process.exit(2);
   }
   console.log('\x1b[32mAll M1 checks passed.\x1b[0m');
 }

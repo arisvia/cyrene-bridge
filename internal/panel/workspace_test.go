@@ -72,6 +72,41 @@ func TestNormalizeWorkspaceRejectsNonExistentAndFiles(t *testing.T) {
 	}
 }
 
+// The old check compared for equality, so C:\Windows\System32 slipped through.
+// These cases only run when the directory really exists on this machine.
+func TestNormalizeWorkspaceRejectsSystemDirectories(t *testing.T) {
+	state := filepath.Join(t.TempDir(), "state")
+	for _, p := range []string{
+		`C:\Windows`,
+		`C:\Windows\System32`,
+		`C:\Program Files`,
+		`C:\Program Files\Common Files`,
+		`C:\ProgramData`,
+		`C:\`,
+	} {
+		if _, err := os.Stat(p); err != nil {
+			continue
+		}
+		if _, err := normalizeWorkspace("sys", p, state); err == nil {
+			t.Errorf("%s was accepted as a workspace", p)
+		}
+	}
+}
+
+func TestNormalizeWorkspaceRejectsUNCAndDevicePaths(t *testing.T) {
+	state := filepath.Join(t.TempDir(), "state")
+	for _, p := range []string{
+		`\\attacker\share\repo`,
+		`\\.\PhysicalDrive0`,
+		`\\?\C:\Windows`,
+		`//attacker/share/repo`,
+	} {
+		if _, err := normalizeWorkspace("unc", p, state); err == nil {
+			t.Errorf("%q was accepted as a workspace", p)
+		}
+	}
+}
+
 func TestNormalizeWorkspaceRejectsHomeRoot(t *testing.T) {
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {

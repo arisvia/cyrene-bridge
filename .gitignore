@@ -21,7 +21,7 @@ webui/dist/
 .env.*
 
 # Local scratch: test binaries, throwaway state dirs, dev tokens
-.tmp/
+.cache/
 
 # OS
 Thumbs.db

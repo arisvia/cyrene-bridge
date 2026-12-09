@@ -9,6 +9,13 @@ func TestValidRedirectURI(t *testing.T) {
 		"https://oauth-redirect-test.googleusercontent.com/r/abc123",
 		"https://oauth-redirect.googleusercontent.com/a/abc123",
 		"https://oauth-redirect-sandbox.googleusercontent.com/a/x/y",
+		// Percent-encoding a character that is not a separator is harmless:
+		// the server and the browser read the same path.
+		"https://oauth-redirect.googleusercontent.com/r/abc%2Ddef",
+		"https://oauth-redirect.googleusercontent.com/r/abc%7Edef",
+		"https://oauth-redirect.googleusercontent.com/r/a%3Db",
+		"https://oauth-redirect.googleusercontent.com/r/abc%41",
+		"https://oauth-redirect.googleusercontent.com/r/abc%20def",
 	}
 	for _, u := range valid {
 		if !ValidRedirectURI(u) {
@@ -28,6 +35,20 @@ func TestValidRedirectURI(t *testing.T) {
 		"https://oauth-redirect.googleusercontent.com:8443/r/a",  // explicit port
 		"https://user@oauth-redirect.googleusercontent.com/r/a",  // userinfo
 		"https://oauth-redirect.googleusercontent.com/r/a\\b",    // backslash confusion
+		// A prefix check alone would let these through, and the server and
+		// the browser need not agree on where such a path ends up.
+		"https://oauth-redirect.googleusercontent.com/r/",            // empty id
+		"https://oauth-redirect.googleusercontent.com/a/",            // empty id
+		"https://oauth-redirect.googleusercontent.com/r/../evil",     // traversal
+		"https://oauth-redirect.googleusercontent.com/r/./x",         // dot segment
+		"https://oauth-redirect.googleusercontent.com/r/a/../../b",   // deeper traversal
+		"https://oauth-redirect.googleusercontent.com/r//evil",       // empty segment
+		"https://oauth-redirect.googleusercontent.com/r/%2e%2e/evil", // encoded traversal
+		// An encoded separator is the one encoding that can make the server
+		// and the browser disagree about the path.
+		"https://oauth-redirect.googleusercontent.com/r/x%2Fy", // encoded slash
+		"https://oauth-redirect.googleusercontent.com/r/x%5Cy", // encoded backslash
+		"https://oauth-redirect.googleusercontent.com/r/x%2fy", // lowercase form
 	}
 	for _, u := range invalid {
 		if ValidRedirectURI(u) {

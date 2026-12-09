@@ -1,6 +1,7 @@
 package panel
 
 import (
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -19,11 +20,18 @@ func ServePage(w http.ResponseWriter, _ *http.Request, cfg *config.Config) {
 	h.Set("Cache-Control", "no-store")
 	if cfg.Dashboard != "" {
 		path := filepath.Join(cfg.Dashboard, "index.html")
-		if data, err := os.ReadFile(path); err == nil {
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write(data)
+		data, err := os.ReadFile(path)
+		if err != nil {
+			// Silently serving the embedded page would make a wrong -dashboard
+			// path, or an unbuilt frontend, look like a working one.
+			slog.Error("cannot read the dashboard directory", "path", path, "err", err)
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte("<!doctype html><meta charset=\"utf-8\"><p>Cannot read the -dashboard directory; see the bridge log.</p>"))
 			return
 		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(data)
+		return
 	}
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte(panelHTML))

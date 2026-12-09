@@ -59,17 +59,42 @@ func run() error {
 	engine := policy.New(st)
 	mcpSrv := mcpserver.New(cfg, st, engine, version)
 	oauthSrv := oauth.New(cfg, st)
-	panelSrv := panel.New(cfg, st)
+	panelAuth, err := panel.NewAuth(cfg.DataDir, cfg.Password)
+	if err != nil {
+		return err
+	}
+	panelSrv := panel.New(cfg, st, panelAuth)
 
 	mux := http.NewServeMux()
 
 	// Discovery. Both well-known URLs are registered explicitly and must
 	// answer 200 JSON: the platform takes the first URL that responds at all,
 	// error responses included, so neither may fall through to the panel.
-	mux.HandleFunc("GET /.well-known/oauth-authorization-server", oauthSrv.HandleAuthorizationServerMetadata)
-	mux.HandleFunc("GET /.well-known/openid-configuration", oauthSrv.HandleAuthorizationServerMetadata)
-	mux.HandleFunc("GET /.well-known/oauth-protected-resource", oauthSrv.HandleProtectedResourceMetadata)
-	mux.HandleFunc("GET /.well-known/oauth-protected-resource/mcp", oauthSrv.HandleProtectedResourceMetadata)
+	//
+	// The trailing-slash and /mcp-suffixed variants are aliases. The platform
+	// documents that it appends well-known to the authorization server's path
+	// when that server is not at the domain root; this server is at the root,
+	// but answering the variants too costs nothing and turns a possible
+	// "cannot discover configuration" failure into a normal discovery.
+	asMeta := oauthSrv.HandleAuthorizationServerMetadata
+	prmMeta := oauthSrv.HandleProtectedResourceMetadata
+	for _, p := range []string{
+		"/.well-known/oauth-authorization-server",
+		"/.well-known/oauth-authorization-server/",
+		"/.well-known/oauth-authorization-server/mcp",
+		"/.well-known/openid-configuration",
+		"/.well-known/openid-configuration/",
+		"/.well-known/openid-configuration/mcp",
+	} {
+		mux.HandleFunc("GET "+p, asMeta)
+	}
+	for _, p := range []string{
+		"/.well-known/oauth-protected-resource",
+		"/.well-known/oauth-protected-resource/",
+		"/.well-known/oauth-protected-resource/mcp",
+	} {
+		mux.HandleFunc("GET "+p, prmMeta)
+	}
 
 	// OAuth authorization server.
 	mux.HandleFunc("POST /oauth/register", oauthSrv.HandleRegister)
@@ -77,18 +102,19 @@ func run() error {
 	mux.HandleFunc("POST /oauth/token", oauthSrv.HandleToken)
 	mux.HandleFunc("POST /oauth/revoke", oauthSrv.HandleRevoke)
 
-	// MCP. The Host allowlist runs first so that a rejected host never even
-	// reaches token verification; the bearer middleware sits inside it. GET
-	// and DELETE are answered with 405 before authentication, because the
-	// platform probes the optional GET stream and must not see a 401 there
-	// (docs/PROTOCOL.md §1).
+	// MCP. GET and DELETE are answered with 405 before authentication,
+	// because the platform probes the optional GET stream and must not see a
+	// 401 there (docs/PROTOCOL.md §1). The Host check is applied globally
+	// below, so a rejected host never reaches token verification.
 	mcpHandler := auth.RequireBearerToken(oauthSrv.VerifyAccessToken, &auth.RequireBearerTokenOptions{
 		Scopes:              []string{"bridge"},
 		ResourceMetadataURL: cfg.Issuer + "/.well-known/oauth-protected-resource",
 	})(mcpSrv.Handler())
-	mux.Handle("/mcp", mcpSrv.HostAllowlist(postOnly(mcpHandler)))
+	mux.Handle("/mcp", postOnly(mcpHandler))
 
-	// Panel API and the panel page itself.
+	// Panel API and the panel page itself. The page is served without a
+	// session check because it contains no data; every /api/* route behind it
+	// requires one.
 	panelSrv.Register(mux)
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
 		if !util.IsLocalRequest(r) {
@@ -115,8 +141,10 @@ func run() error {
 	})
 
 	srv := &http.Server{
-		Addr:              cfg.Addr,
-		Handler:           securityHeaders(mux),
+		Addr: cfg.Addr,
+		// Host allowlist outermost, so a rebound host cannot reach any route;
+		// then the shared response headers; then the routes.
+		Handler:           hostAllowlist(cfg, securityHeaders(mux)),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       60 * time.Second,
 		WriteTimeout:      0, // tool calls may hold the response open for the approval window
@@ -124,13 +152,17 @@ func run() error {
 		MaxHeaderBytes:    64 << 10,
 	}
 
-	go cleanupLoop(ctx, st, oauthSrv)
+	go cleanupLoop(ctx, st, oauthSrv, panelAuth)
 
 	errCh := make(chan error, 1)
 	go func() {
 		logger.Info("cyrene-bridge listening",
 			"addr", cfg.Addr, "origin", cfg.Origin, "data_dir", cfg.DataDir,
 			"local_only", cfg.LocalOnly, "version", version)
+		if cfg.Password == "" {
+			// Otherwise the owner has no way to find the generated password.
+			logger.Info("panel password file", "path", panelAuth.PasswordFile())
+		}
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}
@@ -143,10 +175,18 @@ func run() error {
 		logger.Info("shutting down")
 	}
 
+	// Close SSE streams first: their handlers never return on their own, and
+	// Shutdown waits for active requests, so an open panel tab would otherwise
+	// hold shutdown open until the timeout and make the process exit non-zero.
+	panelSrv.Events().Close()
+
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := srv.Shutdown(shutdownCtx); err != nil {
-		return fmt.Errorf("shutdown: %w", err)
+		// A request that outlives the grace period is not a reason to report
+		// a failed shutdown; force the connections closed and exit cleanly.
+		logger.Warn("graceful shutdown timed out, closing connections", "err", err)
+		_ = srv.Close()
 	}
 	return nil
 }
@@ -168,6 +208,26 @@ func postOnly(next http.Handler) http.Handler {
 	})
 }
 
+// hostAllowlist rejects requests whose Host header is neither the configured
+// public origin nor this listener's loopback address.
+//
+// It is applied to every path, not just /mcp: the panel and the OAuth
+// endpoints need DNS-rebinding protection just as much, and /mcp alone is not
+// enough because a rebound page could otherwise reach /api/* directly
+// (docs/PROTOCOL.md §2, docs/SECURITY.md §1).
+func hostAllowlist(cfg *config.Config, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !cfg.HostAllowed(r.Host) {
+			util.WriteJSON(w, http.StatusMisdirectedRequest, map[string]string{
+				"error":             "invalid_host",
+				"error_description": "this Host header is not served by this bridge",
+			})
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 // securityHeaders applies the headers that are safe for every response. The
 // stricter panel CSP is set where the HTML is served.
 func securityHeaders(next http.Handler) http.Handler {
@@ -181,9 +241,9 @@ func securityHeaders(next http.Handler) http.Handler {
 	})
 }
 
-// cleanupLoop removes expired rows and stale rate-limit buckets every 5
-// minutes (docs/PROTOCOL.md §4.7).
-func cleanupLoop(ctx context.Context, st *store.Store, oauthSrv *oauth.Server) {
+// cleanupLoop removes expired rows, stale rate-limit buckets and stale login
+// throttles every 5 minutes (docs/PROTOCOL.md §4.7).
+func cleanupLoop(ctx context.Context, st *store.Store, oauthSrv *oauth.Server, panelAuth *panel.Auth) {
 	ticker := time.NewTicker(5 * time.Minute)
 	defer ticker.Stop()
 	for {
@@ -195,6 +255,7 @@ func cleanupLoop(ctx context.Context, st *store.Store, oauthSrv *oauth.Server) {
 				slog.Warn("cleanup failed", "err", err)
 			}
 			oauthSrv.SweepRateLimits()
+			panelAuth.SweepLogins()
 		}
 	}
 }

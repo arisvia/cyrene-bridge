@@ -32,6 +32,11 @@ func Open(ctx context.Context, dataDir string) (*Store, error) {
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return nil, fmt.Errorf("create data dir: %w", err)
 	}
+	// 0o700 means nothing on Windows, and a permissive umask can widen it on
+	// POSIX. The directory holds token hashes, policies and the panel secrets.
+	if err := restrictToCurrentUser(dataDir); err != nil {
+		return nil, fmt.Errorf("secure data dir: %w", err)
+	}
 	path := filepath.Join(dataDir, "data.sqlite")
 	dsn := "file:" + filepath.ToSlash(path) +
 		"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)"
@@ -51,6 +56,19 @@ func Open(ctx context.Context, dataDir string) (*Store, error) {
 	if err := s.migrate(ctx); err != nil {
 		db.Close()
 		return nil, err
+	}
+	// SQLite creates the file (and its -wal/-shm siblings) when the connection
+	// opens, so they only exist now. Tighten them after the schema is in
+	// place; the directory ACL above stops new files inheriting anything
+	// permissive, and this covers databases created before that was true.
+	for _, f := range []string{path, path + "-wal", path + "-shm"} {
+		if _, err := os.Stat(f); err != nil {
+			continue
+		}
+		if err := restrictToCurrentUser(f); err != nil {
+			db.Close()
+			return nil, fmt.Errorf("secure %s: %w", filepath.Base(f), err)
+		}
 	}
 	return s, nil
 }
@@ -317,18 +335,20 @@ const (
 	DecisionDeny  = "deny"
 )
 
-// Policy is one (connection, workspace) grant.
+// Policy is one (connection, workspace) grant. The tags matter: the panel
+// reads these fields as snake_case, and without them the grant UI would show
+// every workspace as "not granted" no matter what the database says.
 type Policy struct {
-	ConnectionID string
-	WorkspaceID  string
-	Revision     int64
-	Read         string
-	Write        string
-	Delete       string
-	Push         string
-	Command      string
-	GrantedAt    int64
-	UpdatedAt    int64
+	ConnectionID string `json:"connection_id"`
+	WorkspaceID  string `json:"workspace_id"`
+	Revision     int64  `json:"revision"`
+	Read         string `json:"read"`
+	Write        string `json:"write"`
+	Delete       string `json:"delete"`
+	Push         string `json:"push"`
+	Command      string `json:"command"`
+	GrantedAt    int64  `json:"granted_at"`
+	UpdatedAt    int64  `json:"updated_at"`
 }
 
 // Perm returns the decision stored for a permission key.
@@ -476,10 +496,32 @@ func (s *Store) OpenPairingWindow(ctx context.Context, d time.Duration, byIP str
 	return s.PairingState(ctx)
 }
 
-// ClosePairingWindow closes the window immediately.
+// ClosePairingWindow closes the window immediately and voids every pairing
+// request that has not been approved yet.
+//
+// Without the cleanup, requests created while the window was open would keep
+// occupying the pending quota (16) until their own TTL ran out, so an attacker
+// who filled the quota during one window could keep the owner from pairing
+// even after closing and reopening it.
 func (s *Store) ClosePairingWindow(ctx context.Context) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE pairing_state SET pairing_open_until = 0 WHERE id = 1`)
-	return err
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx,
+		`DELETE FROM oauth_pending WHERE approved = 0`); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx,
+		`DELETE FROM pairing_requests WHERE pending_key NOT IN (SELECT key FROM oauth_pending)`); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE pairing_state SET pairing_open_until = 0 WHERE id = 1`); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // ---------------------------------------------------------- pairing requests
@@ -576,10 +618,53 @@ func (s *Store) LookupPending(ctx context.Context, key string) (PendingState, er
 	return st, nil
 }
 
+// ConsumeApprovedPending atomically claims an approved pairing and stores the
+// authorization code it is entitled to, all in one transaction.
+//
+// It exists so that two concurrent polls of the same pairing code can never
+// both mint a code: the DELETE ... RETURNING is a single statement, so only
+// one of them sees a row. The second gets ErrNotFound.
+func (s *Store) ConsumeApprovedPending(ctx context.Context, pendingKey, codeKey string, codeTTL time.Duration) (clientID, paramsJSON string, err error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return "", "", err
+	}
+	defer tx.Rollback()
+	until := time.Now().Add(codeTTL).Unix()
+	err = tx.QueryRowContext(ctx, `
+		DELETE FROM oauth_pending
+		WHERE key = ? AND approved = 1 AND expires_at > ?
+		RETURNING client_id, params_json`, pendingKey, now()).
+		Scan(&clientID, &paramsJSON)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", "", ErrNotFound
+	}
+	if err != nil {
+		return "", "", err
+	}
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO oauth_codes (key, client_id, params_json, expires_at) VALUES (?, ?, ?, ?)`,
+		codeKey, clientID, paramsJSON, until); err != nil {
+		return "", "", err
+	}
+	if _, err := tx.ExecContext(ctx,
+		`DELETE FROM pairing_requests WHERE pending_key = ?`, pendingKey); err != nil {
+		return "", "", err
+	}
+	if err := tx.Commit(); err != nil {
+		return "", "", err
+	}
+	return clientID, paramsJSON, nil
+}
+
 // ApprovePairing marks a pairing approved and shortens its TTL. pendingKey is
 // SHA256(pairing code), so approval is bound to the code the owner read off
 // the waiting page rather than to a row id. It writes no policies row:
 // approval grants a connection identity and nothing else.
+//
+// Approving twice returns ErrNotFound: the `approved = 0` condition keeps a
+// second click (or a replayed panel request) from restarting the window in
+// which the code can be claimed.
 func (s *Store) ApprovePairing(ctx context.Context, pendingKey string, ttl time.Duration) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -588,7 +673,8 @@ func (s *Store) ApprovePairing(ctx context.Context, pendingKey string, ttl time.
 	defer tx.Rollback()
 	until := time.Now().Add(ttl).Unix()
 	res, err := tx.ExecContext(ctx,
-		`UPDATE oauth_pending SET approved = 1, expires_at = ? WHERE key = ? AND expires_at > ?`,
+		`UPDATE oauth_pending SET approved = 1, expires_at = ?
+		 WHERE key = ? AND approved = 0 AND expires_at > ?`,
 		until, pendingKey, now())
 	if err != nil {
 		return err
@@ -617,6 +703,22 @@ func (s *Store) RejectPairing(ctx context.Context, pendingKey string) error {
 		return err
 	}
 	return tx.Commit()
+}
+
+// PendingKeyForRequest returns the pending key behind a pairing request id.
+// It reports ErrNotFound for a request that expired or was already handled.
+func (s *Store) PendingKeyForRequest(ctx context.Context, requestID string) (string, error) {
+	var key string
+	err := s.db.QueryRowContext(ctx,
+		`SELECT pending_key FROM pairing_requests WHERE id = ? AND expires_at > ?`,
+		requestID, now()).Scan(&key)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrNotFound
+	}
+	if err != nil {
+		return "", err
+	}
+	return key, nil
 }
 
 // ------------------------------------------------------------------- codes
@@ -649,14 +751,6 @@ func (s *Store) ConsumeCode(ctx context.Context, key string) (clientID, paramsJS
 		return "", "", err
 	}
 	return clientID, paramsJSON, nil
-}
-
-// InsertCode stores an authorization code (hashed).
-func (s *Store) InsertCode(ctx context.Context, key, clientID, paramsJSON string, expiresAt int64) error {
-	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO oauth_codes (key, client_id, params_json, expires_at) VALUES (?, ?, ?, ?)`,
-		key, clientID, paramsJSON, expiresAt)
-	return err
 }
 
 // ------------------------------------------------------------------ tokens
@@ -802,13 +896,46 @@ func (s *Store) RevokeConnection(ctx context.Context, connectionID string) error
 	return tx.Commit()
 }
 
-// RevokeClient removes everything tied to a client id (RFC 7009 style).
+// RevokeClient removes everything tied to a client id (RFC 7009 style),
+// including the grants its connections held. Leaving policies behind would
+// mean a later connection that happened to reuse a connection id inherited
+// them, so every connection id belonging to the client is fully revoked.
 func (s *Store) RevokeClient(ctx context.Context, clientID string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
+	rows, err := tx.QueryContext(ctx,
+		`SELECT DISTINCT connection_id FROM oauth_tokens WHERE client_id = ?`, clientID)
+	if err != nil {
+		return err
+	}
+	var conns []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return err
+		}
+		conns = append(conns, id)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+
+	for _, id := range conns {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM policies WHERE connection_id = ?`, id); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE approvals SET status = 'stale' WHERE connection_id = ? AND status = 'pending'`,
+			id); err != nil {
+			return err
+		}
+	}
 	for _, q := range []string{
 		`DELETE FROM oauth_tokens WHERE client_id = ?`,
 		`DELETE FROM oauth_codes WHERE client_id = ?`,
@@ -936,25 +1063,33 @@ func (s *Store) ListAudit(ctx context.Context, limit int) ([]AuditEntry, error) 
 
 // ----------------------------------------------------------------- cleanup
 
-// Cleanup deletes expired rows. Refresh tokens are kept until they actually
-// expire so that a link survives long idle periods.
+// Cleanup deletes rows that are no longer needed. Each statement carries its
+// own cutoff so the intent is explicit rather than inferred from the SQL text.
 func (s *Store) Cleanup(ctx context.Context) error {
 	t := now()
-	for _, q := range []string{
-		`DELETE FROM oauth_pending WHERE expires_at <= ?`,
-		`DELETE FROM oauth_codes WHERE expires_at <= ?`,
-		`DELETE FROM oauth_tokens WHERE kind = 'access' AND expires_at <= ?`,
-		`DELETE FROM oauth_tokens WHERE kind = 'refresh' AND expires_at <= ?`,
-		`DELETE FROM pairing_requests WHERE expires_at <= ?`,
-		`DELETE FROM oauth_clients WHERE expires_at <= ?`,
-		`DELETE FROM approvals WHERE status <> 'pending' AND expires_at <= ?`,
-		`DELETE FROM audit WHERE at < ?`,
+	auditCutoff := time.Now().Add(-30 * 24 * time.Hour).Unix()
+	jobCutoff := time.Now().Add(-7 * 24 * time.Hour).Unix()
+	for _, c := range []struct {
+		query string
+		arg   int64
+	}{
+		{`DELETE FROM oauth_pending WHERE expires_at <= ?`, t},
+		{`DELETE FROM oauth_codes WHERE expires_at <= ?`, t},
+		{`DELETE FROM oauth_tokens WHERE kind = 'access' AND expires_at <= ?`, t},
+		// A refresh token is deleted only once it has really expired, so a
+		// link survives long idle periods.
+		{`DELETE FROM oauth_tokens WHERE kind = 'refresh' AND expires_at <= ?`, t},
+		{`DELETE FROM pairing_requests WHERE expires_at <= ?`, t},
+		{`DELETE FROM oauth_clients WHERE expires_at <= ?`, t},
+		// Decided approvals, and approvals nobody answered in time.
+		{`DELETE FROM approvals WHERE status <> 'pending' AND expires_at <= ?`, t},
+		{`DELETE FROM approvals WHERE status = 'pending' AND expires_at <= ?`, t},
+		// Finished jobs keep their logs for a week.
+		{`DELETE FROM jobs WHERE ended_at IS NOT NULL AND ended_at < ?`, jobCutoff},
+		// The audit log is kept for 30 days (docs/DATA.md §4).
+		{`DELETE FROM audit WHERE at < ?`, auditCutoff},
 	} {
-		arg := t
-		if strings.Contains(q, "FROM audit") {
-			arg = time.Now().Add(-30 * 24 * time.Hour).Unix()
-		}
-		if _, err := s.db.ExecContext(ctx, q, arg); err != nil {
+		if _, err := s.db.ExecContext(ctx, c.query, c.arg); err != nil {
 			return err
 		}
 	}

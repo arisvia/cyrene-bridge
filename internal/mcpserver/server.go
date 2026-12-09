@@ -50,7 +50,11 @@ func New(cfg *config.Config, s *store.Store, p *policy.Engine, version string) *
 // Stateless + JSONResponse matches what the platform expects: a single POST
 // endpoint, no Mcp-Session-Id, GET and DELETE answered with 405.
 // DisableLocalhostProtection is required because cloudflared dials back into
-// 127.0.0.1 with the public Host header; HostAllowlist below replaces it.
+// 127.0.0.1 with the public Host header; the global Host allowlist in
+// cmd/bridge replaces it.
+//
+// MaxRequestBodyBytes caps the request body. The SDK's default is no limit at
+// all, which would let one authenticated request exhaust memory.
 func (s *Server) Handler() http.Handler {
 	h := mcp.NewStreamableHTTPHandler(
 		func(*http.Request) *mcp.Server { return s.mcp },
@@ -58,28 +62,10 @@ func (s *Server) Handler() http.Handler {
 			Stateless:                  true,
 			JSONResponse:               true,
 			DisableLocalhostProtection: true,
+			MaxRequestBodyBytes:        1 << 20, // 1 MiB; MCP requests are tiny
 		},
 	)
 	return h
-}
-
-// HostAllowlist rejects requests whose Host header is neither the configured
-// public origin nor this listener's loopback address. This is the DNS
-// rebinding guard (docs/PROTOCOL.md §2); X-Forwarded-Host is not trusted
-// because any client can forge it.
-func (s *Server) HostAllowlist(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !s.cfg.HostAllowed(r.Host) {
-			w.Header().Set("Content-Type", "application/json; charset=utf-8")
-			w.WriteHeader(http.StatusMisdirectedRequest)
-			_ = json.NewEncoder(w).Encode(map[string]string{
-				"error":             "invalid_host",
-				"error_description": "this Host header is not served by this bridge",
-			})
-			return
-		}
-		next.ServeHTTP(w, r)
-	})
 }
 
 // registerTools registers the M1 tool set. M1 ships exactly one read-only
@@ -142,11 +128,16 @@ func (s *Server) handleWorkspaceStatus(ctx context.Context, req *mcp.CallToolReq
 		}, true), nil, nil
 	}
 
+	// Go through the policy engine rather than reading the policy row here:
+	// one place decides what a missing row means, so the answer cannot drift
+	// away from policy.Engine.Check as later milestones add tools.
 	var granted []store.Policy
 	for _, ws := range all {
+		if s.policy.Check(ctx, connID, ws.ID, store.PermRead) != policy.Allow {
+			continue
+		}
 		p, err := s.store.GetPolicy(ctx, connID, ws.ID)
-		if err != nil || p.Perm(store.PermRead) != store.DecisionAllow {
-			// Missing row or anything other than allow: not visible.
+		if err != nil {
 			continue
 		}
 		granted = append(granted, *p)

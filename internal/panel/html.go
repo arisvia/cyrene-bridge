@@ -41,8 +41,19 @@ code{font-family:ui-monospace,Consolas,monospace;font-size:.85rem;word-break:bre
 </head>
 <body>
 <main>
-<header><h1>Cyrene Bridge</h1><span class="origin" id="origin"></span></header>
+<header><h1>Cyrene Bridge</h1><span class="origin" id="origin"></span>
+<span style="flex:1"></span><button id="btnLogout" hidden>退出</button></header>
 
+<section id="login" hidden>
+<h2>登录</h2>
+<p class="muted">面板需要密码。首次启动时密码写在状态目录的 <code>panel.password</code> 里，也可用 <code>-password</code> 指定。</p>
+<div class="row">
+<input id="password" type="password" placeholder="面板密码" size="34" autocomplete="current-password">
+<button class="primary" id="btnLogin">登录</button>
+</div>
+</section>
+
+<div id="app" hidden>
 <section>
 <h2>配对窗口</h2>
 <div class="row">
@@ -83,6 +94,7 @@ code{font-family:ui-monospace,Consolas,monospace;font-size:.85rem;word-break:bre
 <h2>活动日志</h2>
 <div id="audit"></div>
 </section>
+</div>
 </main>
 <div id="toast"></div>
 
@@ -92,14 +104,23 @@ let status = null;
 
 function toast(msg){ const t = $('toast'); t.textContent = msg; t.classList.add('show'); setTimeout(() => t.classList.remove('show'), 2200); }
 
+function csrf(){ const m = document.cookie.match(/(?:^|;\s*)cyrene_bridge_csrf=([^;]+)/); return m ? decodeURIComponent(m[1]) : ''; }
+
 async function api(path, body){
-  const res = await fetch(path, body === undefined ? {} : {
-    method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)
-  });
+  const opts = body === undefined ? {} : {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json', 'X-CSRF-Token': csrf()},
+    body: JSON.stringify(body)
+  };
+  const res = await fetch(path, opts);
   const data = await res.json().catch(() => ({}));
+  if (res.status === 401 && path !== '/api/login') { showLogin(); throw new Error('not_authenticated'); }
   if (!res.ok) { toast(data.message || data.error || ('HTTP ' + res.status)); throw new Error(data.error || res.status); }
   return data;
 }
+
+function showLogin(){ $('app').hidden = true; $('login').hidden = false; $('btnLogout').hidden = true; $('password').focus(); }
+function showApp(){ $('login').hidden = true; $('app').hidden = false; $('btnLogout').hidden = false; }
 
 function esc(s){ return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 function fmtTime(unix){ return unix ? new Date(unix * 1000).toLocaleString() : '—'; }
@@ -201,12 +222,34 @@ document.addEventListener('change', async (ev) => {
   }
 });
 
-const es = new EventSource('/api/events');
-for (const name of ['pairing','pairing_approved','pairing_rejected','policy','policy_revoked','workspace','connection_revoked']) {
-  es.addEventListener(name, () => { refresh(); refreshAudit(); });
+let es = null;
+function connectEvents(){
+  if (es) es.close();
+  es = new EventSource('/api/events');
+  for (const name of ['pairing','pairing_approved','pairing_rejected','policy','policy_revoked','workspace','connection_revoked']) {
+    es.addEventListener(name, () => { refresh(); refreshAudit(); });
+  }
 }
-setInterval(refresh, 5000);
-refresh(); refreshAudit();
+
+$('btnLogin').onclick = async () => {
+  try {
+    await api('/api/login', {password: $('password').value});
+    $('password').value = '';
+    showApp(); await refresh(); await refreshAudit(); connectEvents();
+  } catch (e) { /* the toast already reported it */ }
+};
+$('password').addEventListener('keydown', (ev) => { if (ev.key === 'Enter') $('btnLogin').click(); });
+$('btnLogout').onclick = async () => {
+  try { await api('/api/logout', {}); } catch (e) {}
+  if (es) { es.close(); es = null; }
+  showLogin();
+};
+
+setInterval(() => { if (!$('app').hidden) refresh(); }, 5000);
+(async () => {
+  try { await refresh(); await refreshAudit(); showApp(); connectEvents(); }
+  catch (e) { showLogin(); }
+})();
 </script>
 </body>
 </html>

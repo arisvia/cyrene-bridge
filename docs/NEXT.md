@@ -271,25 +271,35 @@ curl -sS -X DELETE -H "Authorization: Bearer $CF_API_TOKEN" \
 
 服务端已就绪，剩下只能在 Gemini 网页端里做：
 
-1. 桥接器以生产配置常驻：
+1. 桥接器以生产配置常驻（面板密码见下一步）：
    ```powershell
    cd C:\Code\cyrene-bridge
    go build -o cyrene-bridge.exe ./cmd/bridge
    .\cyrene-bridge.exe -origin https://bridge.zzkaho.cloud
    ```
-2. 打开 <http://127.0.0.1:20130/> 面板，点「允许新连接配对」。
+   首次启动会在状态目录生成 `panel.password`，启动日志会打印它的完整路径；也可以用 `-password <密码>` 指定。
+2. 打开 <http://127.0.0.1:20130/> 面板，用上一步的密码**登录**，点「允许新连接配对」。
 3. Gemini → 设置 → Gemini Apps Developer Mode → 选择应用 → **+ 新建** → 填 `https://bridge.zzkaho.cloud/mcp`，
    「其他设置」里的 Client ID / Secret **留空**。
 4. 浏览器出现等待页并显示配对码 → 把配对码粘到面板里批准。
 5. 先在 Gemini 里试一次调用，应被明确拒绝（零权限起步）；在面板把该连接对某个工作区的 `read` 改为 `allow`，
    再发一条 `@应用名 看下工作区状态`，Event Log 里 `tools/call` 应返回 200。
 
+### M1 之后做了什么（独立审查与修复）
+
+M1 实现完成后做了两轮独立代码审查（安全 + 正确性），修掉的问题与对应验证见
+[docs/REVIEW.md](REVIEW.md)。其中最要紧的一条：**面板原本只检查"请求来自本机"，没有任何鉴权**，
+本机任意进程（以及配合 Host 不校验时的任意恶意网页）都能直接授予工作区读权限。现在面板要求
+密码登录会话 + 写操作 CSRF 令牌 + 精确同源 Origin，Host 白名单也提升为全局中间件。
+
 ### M1 之后的待办
 
-- 面板目前是内嵌单文件 HTML（`internal/panel/html.go`），M2 起按 DATA.md §1 换成 SolidJS + Vite + `embed.FS`。
-- `-password` / 面板登录会话（Argon2id + HMAC cookie）留到放开远程面板时再做；M1 面板严格 loopback-only。
+- 面板目前是内嵌单文件 HTML（`internal/panel/html.go`），M2 起按 DATA.md §1 换成 SolidJS + Vite + `embed.FS`；
+  届时移除 CSP 里的 `'unsafe-inline'`。
+- 面板密码会话已提前实现（Argon2id + HMAC cookie + CSRF）。放开远程面板前还需要 HTTPS 下的 `Secure` cookie 与登录审计。
 - 决策 9（`-dcr-token`）仍未定：M1 实测不需要它也能走通 DCR，保持关闭。
-
+- `ListConnections` 的 `first_seen` / `last_seen` 语义仍不准（见 REVIEW.md），M2 加 `created_at` 列时修。
+- 令牌签发（access + refresh）应合并为单事务；`client_secret_post` 分支缺少测试。
 ## 4. 给新会话的提示
 
 - 本项目与 `C:\Code\cyrene-gateway` **无关**，不要去改网关。

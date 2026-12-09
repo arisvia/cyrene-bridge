@@ -82,22 +82,43 @@ func NoStoreHeaders(w http.ResponseWriter) {
 // cannot tell "my own browser" from "the internet". cloudflared overwrites
 // CF-Connecting-IP / X-Forwarded-For, so their mere presence means the
 // request arrived through the tunnel (docs/SECURITY.md §2.1).
+//
+// The returned address is always a syntactically valid IP: a header value that
+// is not one is discarded, because the value is used as a rate-limit key and
+// stored in the pairing log, and a caller able to put arbitrary strings there
+// could otherwise bypass per-address limits and grow the limiter's map without
+// bound.
 func ClientIP(r *http.Request) (ip string, viaProxy bool) {
 	if v := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); v != "" {
-		return v, true
+		if parsed := net.ParseIP(v); parsed != nil {
+			return parsed.String(), true
+		}
+		// A present-but-invalid header still proves the request came through
+		// the proxy, so it stays "public"; only the address is unusable.
+		return proxyUnknown, true
 	}
 	if v := r.Header.Get("X-Forwarded-For"); v != "" {
 		if i := strings.IndexByte(v, ','); i >= 0 {
 			v = v[:i]
 		}
-		return strings.TrimSpace(v), true
+		if parsed := net.ParseIP(strings.TrimSpace(v)); parsed != nil {
+			return parsed.String(), true
+		}
+		return proxyUnknown, true
 	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		host = r.RemoteAddr
 	}
-	return host, false
+	if parsed := net.ParseIP(host); parsed != nil {
+		return parsed.String(), false
+	}
+	return "unknown", false
 }
+
+// proxyUnknown stands in for a proxy header that did not carry a usable
+// address. It is a single bucket, so such requests share one rate limit.
+const proxyUnknown = "proxy-unknown"
 
 // IsLocalRequest reports whether the request really originated on this
 // machine. Anything that carries proxy headers is treated as public, even

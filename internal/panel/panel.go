@@ -1,14 +1,17 @@
 // Package panel serves the local control plane: the pairing window switch,
 // pairing approval, explicit permission grants and the status overview.
 //
-// The panel shares a listener with /mcp, so every route here is restricted to
-// requests that really originated on this machine (docs/SECURITY.md §2.1).
+// The panel shares a listener with /mcp, so it does two things: it refuses
+// anything that did not really originate on this machine (docs/SECURITY.md
+// §2.1), and it requires a password-backed session on every route
+// (docs/SECURITY.md §6). Loopback alone is not authentication.
 package panel
 
 import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -23,11 +26,13 @@ type Server struct {
 	cfg    *config.Config
 	store  *store.Store
 	events *Broadcaster
+	auth   *Auth
 }
 
-// New returns a panel Server.
-func New(cfg *config.Config, s *store.Store) *Server {
-	return &Server{cfg: cfg, store: s, events: NewBroadcaster()}
+// New returns a panel Server. auth must be non-nil: every route but login
+// requires a session.
+func New(cfg *config.Config, s *store.Store, auth *Auth) *Server {
+	return &Server{cfg: cfg, store: s, events: NewBroadcaster(), auth: auth}
 }
 
 // Events exposes the broadcaster so the MCP layer can publish activity.
@@ -35,25 +40,31 @@ func (p *Server) Events() *Broadcaster { return p.events }
 
 // Register mounts the panel routes on mux.
 func (p *Server) Register(mux *http.ServeMux) {
-	mux.HandleFunc("GET /api/status", p.local(p.handleStatus))
-	mux.HandleFunc("GET /api/events", p.local(p.handleEvents))
-	mux.HandleFunc("POST /api/pairing/open", p.local(p.handlePairingOpen))
-	mux.HandleFunc("POST /api/pairing/close", p.local(p.handlePairingClose))
-	mux.HandleFunc("POST /api/pairing/approve", p.local(p.handlePairingApprove))
-	mux.HandleFunc("POST /api/pairing/reject", p.local(p.handlePairingReject))
-	mux.HandleFunc("POST /api/policies/grant", p.local(p.handleGrant))
-	mux.HandleFunc("POST /api/policies/revoke", p.local(p.handleRevoke))
-	mux.HandleFunc("POST /api/workspaces", p.local(p.handleAddWorkspace))
-	mux.HandleFunc("POST /api/connections/revoke", p.local(p.handleRevokeConnection))
-	mux.HandleFunc("GET /api/audit", p.local(p.handleAudit))
+	// Login is the only route reachable without a session, and it is still
+	// limited to local requests.
+	mux.HandleFunc("POST /api/login", p.local(p.handleLogin))
+	mux.HandleFunc("POST /api/logout", p.requireSession(p.handleLogout))
+	mux.HandleFunc("GET /api/status", p.requireSession(p.handleStatus))
+	mux.HandleFunc("GET /api/events", p.requireSession(p.handleEvents))
+	mux.HandleFunc("POST /api/pairing/open", p.requireSession(p.handlePairingOpen))
+	mux.HandleFunc("POST /api/pairing/close", p.requireSession(p.handlePairingClose))
+	mux.HandleFunc("POST /api/pairing/approve", p.requireSession(p.handlePairingApprove))
+	mux.HandleFunc("POST /api/pairing/reject", p.requireSession(p.handlePairingReject))
+	mux.HandleFunc("POST /api/policies/grant", p.requireSession(p.handleGrant))
+	mux.HandleFunc("POST /api/policies/revoke", p.requireSession(p.handleRevoke))
+	mux.HandleFunc("POST /api/workspaces", p.requireSession(p.handleAddWorkspace))
+	mux.HandleFunc("POST /api/connections/revoke", p.requireSession(p.handleRevokeConnection))
+	mux.HandleFunc("GET /api/audit", p.requireSession(p.handleAudit))
 }
 
-// local wraps a handler so that only genuinely local requests reach it.
+// local rejects anything that did not really originate on this machine.
 //
 // Behind cloudflared the socket peer is always 127.0.0.1, so RemoteAddr proves
 // nothing. Anything carrying CF-Connecting-IP or X-Forwarded-For came through
-// the tunnel and is treated as public. Write methods additionally require a
-// same-origin or loopback Origin header.
+// the tunnel and is treated as public.
+//
+// This is a precondition for the panel, not an authorisation: any local
+// process satisfies it. requireSession is what actually authorises.
 func (p *Server) local(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if !util.IsLocalRequest(r) {
@@ -63,34 +74,100 @@ func (p *Server) local(next http.HandlerFunc) http.HandlerFunc {
 			})
 			return
 		}
-		if r.Method != http.MethodGet && !p.originOK(r) {
-			util.WriteJSON(w, http.StatusForbidden, map[string]string{
-				"error":   "bad_origin",
-				"message": "Origin must be this panel or a loopback address.",
-			})
-			return
-		}
 		next(w, r)
 	}
 }
 
+// requireSession enforces a valid panel session, and for write methods a
+// matching CSRF token plus an exact same-origin Origin header.
+func (p *Server) requireSession(next http.HandlerFunc) http.HandlerFunc {
+	return p.local(func(w http.ResponseWriter, r *http.Request) {
+		csrf, err := p.auth.sessionFromRequest(r)
+		if err != nil {
+			clearSessionCookies(w)
+			util.WriteJSON(w, http.StatusUnauthorized, map[string]string{
+				"error":   "not_authenticated",
+				"message": "Sign in to the panel to continue.",
+			})
+			return
+		}
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			// A cross-site page cannot read the CSRF cookie, so it cannot set
+			// this header; a custom header also forces a preflight that the
+			// same-origin policy fails.
+			if !util.ConstantTimeEqual(r.Header.Get(csrfHeader), csrf) {
+				util.WriteJSON(w, http.StatusForbidden, map[string]string{
+					"error":   "bad_csrf",
+					"message": "Missing or invalid CSRF token; reload the panel and retry.",
+				})
+				return
+			}
+			if !p.originOK(r) {
+				util.WriteJSON(w, http.StatusForbidden, map[string]string{
+					"error":   "bad_origin",
+					"message": "Origin must be this panel exactly.",
+				})
+				return
+			}
+		}
+		next(w, r)
+	})
+}
+
+// originOK accepts only the exact origins this panel is served from. An empty
+// Origin is refused: the panel always sends one on writes, and accepting none
+// would let a plain cross-site form submission through.
 func (p *Server) originOK(r *http.Request) bool {
-	origin := r.Header.Get("Origin")
-	if origin == "" {
-		// Same-origin fetch() from the panel includes Origin on POST; a
-		// missing header means a non-browser client such as curl, which is
-		// already gated by the loopback check.
-		return true
-	}
-	switch strings.ToLower(strings.TrimSpace(origin)) {
-	case "null":
+	origin := strings.ToLower(strings.TrimSpace(r.Header.Get("Origin")))
+	if origin == "" || origin == "null" {
 		return false
-	case "http://" + strings.ToLower(r.Host), "https://" + strings.ToLower(r.Host):
-		return true
 	}
-	return strings.HasPrefix(strings.ToLower(origin), "http://127.0.0.1:") ||
-		strings.HasPrefix(strings.ToLower(origin), "http://localhost:") ||
-		strings.HasPrefix(strings.ToLower(origin), "http://[::1]:")
+	port := strconv.Itoa(p.cfg.Port)
+	for _, host := range []string{"127.0.0.1", "localhost", "[::1]"} {
+		if origin == "http://"+host+":"+port {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Password string `json:"password"`
+	}
+	if !decode(w, r, &body) {
+		return
+	}
+	ip, _ := util.ClientIP(r)
+	if ok, wait := p.auth.loginAllowed(ip); !ok {
+		w.Header().Set("Retry-After", strconv.Itoa(int(wait.Seconds())+1))
+		util.WriteJSON(w, http.StatusTooManyRequests, map[string]string{
+			"error":   "locked",
+			"message": "Too many failed sign-in attempts; wait before trying again.",
+		})
+		return
+	}
+	if !p.auth.verifyPassword(body.Password) {
+		p.auth.recordLoginFailure(ip)
+		util.WriteJSON(w, http.StatusUnauthorized, map[string]string{
+			"error":   "bad_credentials",
+			"message": "Incorrect panel password.",
+		})
+		return
+	}
+	p.auth.clearLoginFailures(ip)
+	token, csrf, err := p.auth.sessionToken()
+	if err != nil {
+		fail(w, http.StatusInternalServerError, "unavailable", "could not create a session")
+		return
+	}
+	p.auth.setSessionCookies(w, token, csrf)
+	util.WriteJSON(w, http.StatusOK, map[string]any{"ok": true, "csrf_token": csrf})
+}
+
+func (p *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
+	clearSessionCookies(w)
+	util.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func decode(w http.ResponseWriter, r *http.Request, v any) bool {
@@ -178,6 +255,16 @@ func (p *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusInternalServerError, "no_stream", "streaming unsupported")
 		return
 	}
+	// Refuse before writing the 200 header, so the browser's EventSource sees
+	// a real error instead of an immediately closed stream.
+	ch, cancel := p.events.Subscribe()
+	if ch == nil {
+		fail(w, http.StatusTooManyRequests, "too_many_streams",
+			"Too many open event streams; close another panel tab and reload.")
+		return
+	}
+	defer cancel()
+
 	h := w.Header()
 	h.Set("Content-Type", "text/event-stream")
 	h.Set("Cache-Control", "no-store")
@@ -186,13 +273,17 @@ func (p *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 	flusher.Flush()
 
-	ch, cancel := p.events.Subscribe()
-	defer cancel()
 	ticker := time.NewTicker(20 * time.Second)
 	defer ticker.Stop()
+	// Bound the lifetime so a forgotten tab cannot hold a slot forever; the
+	// page's EventSource reconnects on its own.
+	lifetime := time.NewTimer(30 * time.Minute)
+	defer lifetime.Stop()
 	for {
 		select {
 		case <-r.Context().Done():
+			return
+		case <-lifetime.C:
 			return
 		case <-ticker.C:
 			_, _ = w.Write([]byte(": keepalive\n\n"))
@@ -271,11 +362,16 @@ func (p *Server) handlePairingReject(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadRequest, "bad_request", "id is required")
 		return
 	}
-	var pendingKey string
-	err := p.store.DB().QueryRowContext(r.Context(),
-		`SELECT pending_key FROM pairing_requests WHERE id = ?`, body.ID).Scan(&pendingKey)
+	pendingKey, err := p.store.PendingKeyForRequest(r.Context(), body.ID)
+	if errors.Is(err, store.ErrNotFound) {
+		fail(w, http.StatusNotFound, "not_found", "pairing request expired or already handled")
+		return
+	}
 	if err != nil {
-		fail(w, http.StatusNotFound, "not_found", "no such pairing request")
+		// A locked database or a full disk must not look like "no such
+		// request": the row would still be holding a slot in the pending
+		// quota and the panel would give no hint of the real problem.
+		fail(w, http.StatusInternalServerError, "unavailable", "could not read the pairing request")
 		return
 	}
 	if err := p.store.RejectPairing(r.Context(), pendingKey); err != nil {

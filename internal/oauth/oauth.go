@@ -11,6 +11,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
 	"io"
@@ -163,7 +164,42 @@ func ValidRedirectURI(raw string) bool {
 	if !redirectHosts[strings.ToLower(u.Hostname())] {
 		return false
 	}
-	return strings.HasPrefix(u.Path, "/r/") || strings.HasPrefix(u.Path, "/a/")
+	// The path must be /r/<id> or /a/<id> with a real, non-empty id and no
+	// traversal: a prefix check alone accepts "/r/", "/r/../x" and "/r//x",
+	// and our parser and the browser need not agree on where those end up.
+	prefix := ""
+	for _, p := range []string{"/r/", "/a/"} {
+		if strings.HasPrefix(u.Path, p) {
+			prefix = p
+			break
+		}
+	}
+	if prefix == "" {
+		return false
+	}
+	// Check the decoded path too: a backslash can arrive percent-encoded
+	// (%5C) and then mean a separator to one parser and a character to
+	// another. A raw "%5C" never contains a literal backslash, so the check on
+	// the unparsed string above cannot see it.
+	if strings.Contains(u.Path, "\\") || strings.ContainsFunc(u.Path, unicode.IsControl) {
+		return false
+	}
+	// Slice from the prefix that was actually matched, never from a literal
+	// offset: the two must not be able to drift apart.
+	for _, seg := range strings.Split(strings.TrimPrefix(u.Path, prefix), "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return false
+		}
+	}
+	// An encoded slash is the one remaining encoding that can make the server
+	// and the browser disagree about where a segment ends. Encoding a harmless
+	// character (for example %2D for "-") does not, and rejecting it would
+	// turn a valid Google callback into invalid_redirect_uri. Dot segments
+	// are already covered above, because Go decodes %2e%2e into "..".
+	if strings.Contains(strings.ToUpper(u.RawPath), "%2F") {
+		return false
+	}
+	return true
 }
 
 // --------------------------------------------------------------- rate limit
@@ -173,6 +209,11 @@ type bucket struct {
 	resetAt time.Time
 }
 
+// maxRateLimitKeys bounds the limiter's memory. A caller that can vary its
+// source address (or forge a proxy header on a path that trusts one) must not
+// be able to grow the map without limit between sweeps.
+const maxRateLimitKeys = 8192
+
 // allow returns true when the caller may proceed. limit is per window.
 func (s *Server) allow(key string, limit int, window time.Duration) bool {
 	s.mu.Lock()
@@ -180,6 +221,9 @@ func (s *Server) allow(key string, limit int, window time.Duration) bool {
 	now := time.Now()
 	b, ok := s.rateLimit[key]
 	if !ok || now.After(b.resetAt) {
+		if !ok && len(s.rateLimit) >= maxRateLimitKeys {
+			s.evictOldestLocked()
+		}
 		s.rateLimit[key] = &bucket{count: 1, resetAt: now.Add(window)}
 		return true
 	}
@@ -188,6 +232,30 @@ func (s *Server) allow(key string, limit int, window time.Duration) bool {
 	}
 	b.count++
 	return true
+}
+
+// evictOldestLocked drops expired buckets first and, if that frees nothing,
+// the bucket closest to expiry. The caller must hold s.mu.
+func (s *Server) evictOldestLocked() {
+	now := time.Now()
+	for k, b := range s.rateLimit {
+		if now.After(b.resetAt) {
+			delete(s.rateLimit, k)
+		}
+	}
+	if len(s.rateLimit) < maxRateLimitKeys {
+		return
+	}
+	var oldestKey string
+	var oldest time.Time
+	for k, b := range s.rateLimit {
+		if oldestKey == "" || b.resetAt.Before(oldest) {
+			oldestKey, oldest = k, b.resetAt
+		}
+	}
+	if oldestKey != "" {
+		delete(s.rateLimit, oldestKey)
+	}
 }
 
 // forget resets the bucket for a key (used after a successful pairing so the
@@ -554,7 +622,9 @@ func (s *Server) HandleAuthorize(w http.ResponseWriter, r *http.Request) {
 }
 
 // servePairingStatus answers the waiting page's 4-second poll. Once the owner
-// has approved, it mints the authorization code and redirects to Gemini.
+//
+// Claiming the pending record and storing the code happen in one transaction,
+// so two concurrent polls of the same pairing code cannot both mint a code.
 func (s *Server) servePairingStatus(w http.ResponseWriter, r *http.Request, pairingCode string) {
 	if len(pairingCode) != pairingCodeBytes*2 {
 		writeWaitingPage(w, "")
@@ -567,7 +637,7 @@ func (s *Server) servePairingStatus(w http.ResponseWriter, r *http.Request, pair
 		return
 	}
 	if !st.Exists {
-		// Expired or never existed. Do not say which.
+		// Expired, already claimed, or never existed. Do not say which.
 		writeClosedPage(w)
 		return
 	}
@@ -575,24 +645,28 @@ func (s *Server) servePairingStatus(w http.ResponseWriter, r *http.Request, pair
 		writeWaitingPage(w, pairingCode)
 		return
 	}
-	var params authorizeParams
-	if err := json.Unmarshal([]byte(st.Params), &params); err != nil {
-		http.Error(w, "temporarily unavailable", http.StatusServiceUnavailable)
-		return
-	}
 	code, err := util.RandomToken(32)
 	if err != nil {
 		http.Error(w, "temporarily unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	if err := s.store.InsertCode(r.Context(), util.SHA256Hex(code), st.ClientID, st.Params,
-		time.Now().Add(CodeTTL).Unix()); err != nil {
+	_, paramsJSON, err := s.store.ConsumeApprovedPending(r.Context(), key, util.SHA256Hex(code), CodeTTL)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			// A concurrent poll won the race; answer as if it had expired.
+			writeClosedPage(w)
+			return
+		}
 		http.Error(w, "temporarily unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	// The pending record has done its job.
-	_, _ = s.store.DB().ExecContext(r.Context(), `DELETE FROM oauth_pending WHERE key = ?`, key)
-	_, _ = s.store.DB().ExecContext(r.Context(), `DELETE FROM pairing_requests WHERE pending_key = ?`, key)
+	// Use the parameters the transaction actually claimed, not the ones read
+	// before it, so a concurrent approval cannot change what is signed.
+	var params authorizeParams
+	if err := json.Unmarshal([]byte(paramsJSON), &params); err != nil {
+		http.Error(w, "temporarily unavailable", http.StatusServiceUnavailable)
+		return
+	}
 
 	redirect, err := url.Parse(params.RedirectURI)
 	if err != nil {
@@ -646,6 +720,17 @@ func (s *Server) HandleToken(w http.ResponseWriter, r *http.Request) {
 	}
 	util.NoStoreHeaders(w)
 
+	// Rate limit before anything else: this endpoint authenticates clients and
+	// consumes codes, so it must not be a free oracle.
+	ip, _ := util.ClientIP(r)
+	if !s.allow(rateKey("token", ip), 30, time.Minute) {
+		util.WriteOAuthError(w, http.StatusTooManyRequests, "temporarily_unavailable",
+			"too many token requests from this address")
+		return
+	}
+
+	// ParseForm reads the whole body into memory, so cap it first.
+	r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
 	if err := r.ParseForm(); err != nil {
 		util.WriteOAuthError(w, http.StatusBadRequest, "invalid_request", "form-encoded body expected")
 		return
@@ -653,7 +738,9 @@ func (s *Server) HandleToken(w http.ResponseWriter, r *http.Request) {
 	clientID, clientSecret := clientCredentials(r)
 	client, err := s.store.GetClient(r.Context(), clientID)
 	if err != nil {
-		util.WriteOAuthError(w, http.StatusUnauthorized, "invalid_client", "unknown client")
+		// One message for "no such client" and "wrong secret": a caller must
+		// not be able to enumerate registered client ids.
+		util.WriteOAuthError(w, http.StatusUnauthorized, "invalid_client", "client authentication failed")
 		return
 	}
 	if client.SecretHash != "" && !util.ConstantTimeEqual(util.SHA256Hex(clientSecret), client.SecretHash) {
@@ -704,7 +791,7 @@ func (s *Server) grantAuthorizationCode(w http.ResponseWriter, r *http.Request, 
 		util.WriteOAuthError(w, http.StatusBadRequest, "invalid_grant", "code_verifier does not match code_challenge")
 		return
 	}
-	s.issueTokens(w, r, client, util.SHA256Hex(verifier))
+	s.issueTokens(w, r, client)
 }
 
 func (s *Server) grantRefreshToken(w http.ResponseWriter, r *http.Request, client *store.Client, refresh string) {
@@ -754,7 +841,7 @@ func (s *Server) grantRefreshToken(w http.ResponseWriter, r *http.Request, clien
 	})
 }
 
-func (s *Server) issueTokens(w http.ResponseWriter, r *http.Request, client *store.Client, refreshSeed string) {
+func (s *Server) issueTokens(w http.ResponseWriter, r *http.Request, client *store.Client) {
 	access, err := util.RandomToken(32)
 	if err != nil {
 		util.WriteOAuthError(w, http.StatusInternalServerError, "server_error", "could not issue token")
@@ -765,9 +852,11 @@ func (s *Server) issueTokens(w http.ResponseWriter, r *http.Request, client *sto
 		util.WriteOAuthError(w, http.StatusInternalServerError, "server_error", "could not issue token")
 		return
 	}
-	// The connection id is derived from the refresh token so that re-running
-	// the pairing flow yields a stable identity per link.
-	connectionID := connectionIDFor(s.cfg.Issuer, refreshSeed)
+	// The connection id is derived from this link's fresh random refresh
+	// token, never from anything the client chooses. Deriving it from the PKCE
+	// verifier would let a second pairing that reuses a verifier inherit the
+	// first connection's grants, which would break zero-permission start.
+	connectionID := connectionIDFor(s.cfg.Issuer, util.SHA256Hex(refresh))
 	now := time.Now()
 	for _, t := range []store.Token{
 		{Kind: store.KindAccess, Key: util.SHA256Hex(access), ClientID: client.ID, ConnectionID: connectionID,
@@ -793,15 +882,20 @@ func (s *Server) issueTokens(w http.ResponseWriter, r *http.Request, client *sto
 	})
 }
 
-// connectionIDFor derives a stable, non-secret connection id.
-func connectionIDFor(issuer, seed string) string {
-	h := util.SHA256Hex(issuer + "/" + seed)
+// connectionIDFor derives a stable, non-secret connection id from a value only
+// this server knows (docs/PROTOCOL.md §4.5).
+func connectionIDFor(issuer, refreshKey string) string {
+	h := util.SHA256Hex(issuer + "/" + refreshKey)
 	return h[:32]
 }
 
 // ----------------------------------------------------------------- revoke
 
-// HandleRevoke implements RFC 7009 style revocation by client id.
+// HandleRevoke implements RFC 7009 revocation.
+//
+// The caller must authenticate as the client that owns the token: without
+// that, anyone holding a leaked access token (30 minutes of validity, and it
+// may appear in proxy logs or shell history) could silently unlink the owner.
 func (s *Server) HandleRevoke(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
@@ -809,6 +903,14 @@ func (s *Server) HandleRevoke(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	util.NoStoreHeaders(w)
+
+	ip, _ := util.ClientIP(r)
+	if !s.allow(rateKey("revoke", ip), 10, time.Minute) {
+		util.WriteOAuthError(w, http.StatusTooManyRequests, "temporarily_unavailable",
+			"too many revocation requests from this address")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
 	if err := r.ParseForm(); err != nil {
 		util.WriteOAuthError(w, http.StatusBadRequest, "invalid_request", "form-encoded body expected")
 		return
@@ -818,16 +920,39 @@ func (s *Server) HandleRevoke(w http.ResponseWriter, r *http.Request) {
 		util.WriteOAuthError(w, http.StatusBadRequest, "invalid_request", "token is required")
 		return
 	}
-	// Either kind of token identifies the client to clean up.
+	clientID, clientSecret := clientCredentials(r)
+	if clientID == "" {
+		util.WriteOAuthError(w, http.StatusUnauthorized, "invalid_client", "client_id is required")
+		return
+	}
+	client, err := s.store.GetClient(r.Context(), clientID)
+	if err != nil {
+		util.WriteOAuthError(w, http.StatusUnauthorized, "invalid_client", "client authentication failed")
+		return
+	}
+	if client.SecretHash != "" && !util.ConstantTimeEqual(util.SHA256Hex(clientSecret), client.SecretHash) {
+		util.WriteOAuthError(w, http.StatusUnauthorized, "invalid_client", "client authentication failed")
+		return
+	}
+
+	// Either kind of token identifies what to clean up, but only for the
+	// client that authenticated.
 	for _, kind := range []string{store.KindRefresh, store.KindAccess} {
-		if rec, err := s.store.LookupToken(r.Context(), kind, util.SHA256Hex(token)); err == nil {
-			if err := s.store.RevokeClient(r.Context(), rec.ClientID); err != nil {
-				util.WriteOAuthError(w, http.StatusInternalServerError, "server_error", "revocation failed")
-				return
-			}
-			w.WriteHeader(http.StatusOK)
+		rec, err := s.store.LookupToken(r.Context(), kind, util.SHA256Hex(token))
+		if err != nil {
+			continue
+		}
+		if rec.ClientID != client.ID {
+			util.WriteOAuthError(w, http.StatusBadRequest, "invalid_grant",
+				"token does not belong to this client")
 			return
 		}
+		if err := s.store.RevokeClient(r.Context(), rec.ClientID); err != nil {
+			util.WriteOAuthError(w, http.StatusInternalServerError, "server_error", "revocation failed")
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		return
 	}
 	// RFC 7009: an unknown token is not an error.
 	w.WriteHeader(http.StatusOK)
