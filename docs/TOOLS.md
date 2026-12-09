@@ -1,0 +1,134 @@
+# TOOLS
+
+工具清单、注解与审批映射。命名遵循 [PROTOCOL.md](PROTOCOL.md) §6。
+
+## 1. 注解约定
+
+平台用注解触发运行时确认卡片。**缺省时客户端按最危险处理**（`readOnlyHint=false`、`destructiveHint=true`），所以每个工具都显式写全。
+
+| 工具类别 | `readOnlyHint` | `destructiveHint` | `openWorldHint` |
+|---|---|---|---|
+| 只读查询 | `true` | `false` | `false` |
+| 写入 / 修改 | `false` | `false` | `false` |
+| 删除 / 不可逆 | `false` | `true` | `false` |
+| 推送 / 外部副作用 | `false` | `true` | `true` |
+| 命令执行 | `false` | `true` | `true` |
+
+go-sdk 的 `ToolAnnotations` 里 `ReadOnlyHint` 是 `bool`，`DestructiveHint` 与 `OpenWorldHint` 是 `*bool`（需 `jsonschema.Ptr(true)` 之类的辅助）。
+
+## 2. 权限键
+
+每个工具归属一个权限键，工作区策略里按权限键设 `allow` / `ask` / `deny`。
+
+| 权限键 | 默认 | 覆盖工具 |
+|---|---|---|
+| `read` | `allow` | 工作区状态、目录列表、搜索、读文件、读图片、git 只读 |
+| `write` | `ask` | 写文件、打补丁 |
+| `delete` | `ask` | 删除文件、移到回收站 |
+| `push` | `deny` | `git push`、远端变更 |
+| `command` | `ask` | `run_command`、`stop_command`、`run_task` |
+
+高危权限（`delete` / `push` / `command`）在面板里独立显示，即使整体选了"完全放开"也不自动提权。
+
+## 3. 工具清单
+
+### 3.1 工作区与交接（`read`）
+
+| 工具 | 参数 | 返回 |
+|---|---|---|
+| `workspace_status` | — | 已登记工作区、默认工作区、每个工作区的路径、分支、脏文件数、最近提交、可用任务、指令文件（`AGENTS.md` / `.agents/`）是否存在 |
+| `list_directory` | `project`, `path`（相对，缺省根） | 条目列表：名称、类型、大小、修改时间。跳过 `.git`、依赖目录 |
+| `search_files` | `project`, `pattern`（正则）, `glob`, `max_results`（≤ 200） | 命中列表：路径、行号、该行内容（截断） |
+| `read_file` | `project`, `path`, `start_line`, `end_line` | 带行号的文本；二进制拒绝；单次上限 256 KiB |
+| `read_project_files` | `project`, `paths[]`（≤ 20） | 批量读，减少往返 |
+| `read_image` | `project`, `path` | `[json_metadata, ImageContent]`；魔数校验 PNG/JPEG/WebP/GIF，单次 ≤ 5 MiB |
+| `read_handoff` | `project` | `.agents/handoff.md` 内容（不存在则说明如何创建） |
+
+`workspace_status` 与 `read_handoff` 是交接入口，server instructions 里要求模型在"继续"时先调它们。
+
+### 3.2 写入（`write`）
+
+| 工具 | 参数 | 返回 |
+|---|---|---|
+| `write_file` | `project`, `path`, `content`, `overwrite`（默认 false） | 写入结果 + unified diff |
+| `apply_patch` | `project`, `path`, `patch`（unified diff 片段） | 应用结果 + 变更统计 |
+| `write_project_files` | `project`, `files[]`（≤ 20，每项 `{path, content}`） | 批量写入 + 每文件 diff |
+| `patch_project_files` | `project`, `patches[]`（≤ 20，每项 `{path, patch}`） | 批量补丁 |
+
+- 写入前检查文件是否被外部修改（mtime + 大小 + 内容哈希）；冲突时返回 `save_conflict` 并附当前内容摘要，让模型重新读取。
+- 审批卡展示 unified diff（超过 400 行时折叠）。
+- 所有路径经路径守卫解析符号链接后校验，必须落在工作区内。
+
+### 3.3 删除（`delete`）
+
+| 工具 | 参数 | 返回 |
+|---|---|---|
+| `delete_file` | `project`, `path`, `reason` | 移到工作区回收站（`<state>/trash/<project>/<timestamp>-<name>`），不直接 `unlink` |
+| `list_trash` | `project` | 回收站条目 |
+| `restore_file` | `project`, `trash_id` | 还原到原路径 |
+
+不提供 `git clean`、`git reset --hard` 这类批量销毁工具；确需时由用户在面板手动执行。
+
+### 3.4 Git
+
+| 工具 | 权限键 | 参数 | 返回 |
+|---|---|---|---|
+| `git_status` | `read` | `project` | 分支、upstream、staged / unstaged / untracked 列表 |
+| `git_diff` | `read` | `project`, `path?`, `staged?`, `max_bytes` | unified diff（截断） |
+| `git_log` | `read` | `project`, `limit`（≤ 100） | 提交列表：hash、作者、日期、标题 |
+| `git_exec` | `write` / `push` | `project`, `args[]`（argv，非 shell） | 执行结果。`push` / `reset` / `clean` / `checkout --` / `rebase` 映射到 `push` 权限键 |
+
+`git_exec` 用 argv 数组而非命令字符串，避免注入。写类子命令走 `write` 审批，推送类走 `push` 审批（默认 deny）。
+
+### 3.5 命令执行（`command`）
+
+| 工具 | 参数 | 返回 |
+|---|---|---|
+| `run_command` | `project`, `command`（字符串）, `cwd`（相对，缺省根）, `timeout_seconds`（默认 60，上限 1800）, `background`（默认 false） | 前台：`exit_code`、`stdout_tail`、`stderr_tail`、`elapsed_seconds`；超时或 `background=true`：`job_id` |
+| `run_task` | `project`, `task`（工作区登记的预设任务名） | 同上，命令来自登记的 argv，无自由输入 |
+| `command_status` | `job_id`, `tail_bytes`（默认 8000） | 运行状态、退出码、最新输出尾部 |
+| `stop_command` | `job_id` | 终止进程树并保留最后日志 |
+
+- `job_id` 与状态只对创建它的连接可见。
+- 详细的安全设计见 [SECURITY.md](SECURITY.md) §5。
+
+### 3.6 审批查询
+
+| 工具 | 权限键 | 参数 | 返回 |
+|---|---|---|---|
+| `approval_status` | 无（不需审批） | `request_id` | `pending` / `approved` / `denied` / `expired` / `stale`，批准后附工具结果 |
+
+`approval_status` 不受策略限制，否则模型无法取回已批准的结果。它只对同一连接、同一会话的请求生效。
+
+## 4. 审批挂起协议
+
+1. 工具需要审批时，创建审批记录，返回：
+   ```json
+   {
+     "status": "pending",
+     "request_id": "apr_3f2a...",
+     "action": "apply_patch",
+     "targets": ["src/app.ts"],
+     "impact": "修改 1 个文件（+12 / -3 行）",
+     "expires_at": "2026-12-09T12:05:00Z",
+     "next_step": "用户在 Cyrene Bridge 面板确认后，调用 approval_status 并传入 request_id"
+   }
+   ```
+2. 若配置了 `approval_wait`（默认 15 秒，上限 45 秒）且在窗口内批完，**同一轮**直接返回工具结果，不走 pending。
+3. 超时或被拒绝时返回明确状态和原因，模型据此决定下一步。
+
+窗口上限 45 秒的原因：Cloudflare 默认读超时 125 秒，留出余量给网络与序列化。
+
+## 5. 返回格式
+
+平台不支持 `structuredContent`，所以：
+
+- 处理器返回 `*mcp.CallToolResult`，`Content` 里放一个 `*mcp.TextContent`，内容是 `json.Marshal` 的结果。
+- 用 go-sdk 的泛型 `mcp.AddTool` 时，`Out` 类型不要用结构体（会生成 `outputSchema` 并塞 `structuredContent`，平台不消费）。统一用 `mcp.AddTool(server, tool, func(ctx, req, in In) (*mcp.CallToolResult, any, error)` 并自己构造 Content。
+- 大结果在服务端截断：diff 超过 64 KiB、搜索超过 200 条、日志尾部按 `tail_bytes` 限长。截断时在 JSON 里加 `"truncated": true` 与 `"total": N`。
+
+## 6. 不暴露的东西
+
+- 健康检查、配置、登记工作区、改权限：全部走面板 `/api/*`，不进 `tools/list`（平台要求省略元工具）。
+- 任何读取或转发用户 prompt / 对话历史的能力。
+- 任何调用其他 AI Agent 或模型 API 的能力。

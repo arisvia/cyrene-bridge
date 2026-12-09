@@ -1,0 +1,79 @@
+# AGENTS.md
+
+本仓库是 **Cyrene Bridge**：把 Gemini 网页端通过 Google 官方自定义 MCP 应用接到本机，让它成为能读写工作区、跑 git 和命令的 Agent。
+
+**当前状态：仅规划，尚未写任何代码。** 从 [docs/NEXT.md](docs/NEXT.md) 开始。
+
+## 必读
+
+开工前按顺序读：
+
+1. [docs/NEXT.md](docs/NEXT.md) — 已核实的环境事实、待决策项、M1 开工步骤与验收清单
+2. [docs/PLAN.md](docs/PLAN.md) — 目标、非目标、架构、合规边界
+3. [docs/PROTOCOL.md](docs/PROTOCOL.md) — Gemini 侧协议硬约束、OAuth 授权服务器设计
+4. [docs/DATA.md](docs/DATA.md) — 目录布局、配置、SQLite schema
+5. 其余按需：[TOOLS.md](docs/TOOLS.md)、[SECURITY.md](docs/SECURITY.md)、[HANDOFF.md](docs/HANDOFF.md)、[ROADMAP.md](docs/ROADMAP.md)
+
+## 硬约束
+
+违反这些会导致平台拒绝连接或用户被反复要求重新关联：
+
+- MCP 协议版本上限 `2025-11-25`。`SupportedProtocolVersions` 显式收窄，**不要**包含 `2026-07-28`。
+- 仅 Streamable HTTP 单端点 POST；`GET /mcp` 返回 405。
+- `structuredContent` 不被平台消费，结构化结果手工 JSON 序列化进 `TextContent`。
+- `/.well-known/oauth-authorization-server` 与 `/.well-known/openid-configuration` 必须显式注册并返回 200 JSON。**绝不能落到兜底路由**——平台取第一个有响应的 URL，包括错误响应。
+- 必须提供 `registration_endpoint`（动态客户端注册）。
+- `response_types_supported` 必须含 `"code"`。
+- refresh token **不能轮换**：刷新时原样返回同一个 token 并延长有效期。
+- redirect URI 只允许 `https://oauth-redirect{,-sandbox,-test}.googleusercontent.com/{r,a}/*`。
+- go-sdk 默认的 localhost 保护会让隧道回连返回 403，必须 `DisableLocalhostProtection: true` 并自建 Host 白名单。
+- 工具调用前台预算 ≤ 45 秒（Cloudflare 默认读超时 125 秒），长任务转后台作业。
+
+## 安全默认
+
+- `/mcp` 外层必须包 `auth.RequireBearerToken`。
+- access / refresh / authorization code / 配对码在库里**只存 SHA-256 哈希**。
+- 新连接的策略默认全 deny（`read=allow`，`write=ask`，`delete=ask`，`push=deny`，`command=ask`）。
+- 面板 `/api/*` 与 HTML 仅接受真实来源为 loopback 的请求；其余一律 401。cloudflared 回连时 `RemoteAddr` 恒为 `127.0.0.1`，必须解析 `CF-Connecting-IP` / `X-Forwarded-For` 判断真实来源，见 [docs/SECURITY.md](docs/SECURITY.md) §2.1。
+- 路径守卫必须在 `filepath.EvalSymlinks` 之后校验前缀；Windows 下用 `filepath.Rel` 判断，避免大小写与前缀误判。
+- 审计日志**不记录**文件内容、命令输出全文、用户 prompt、对话历史。
+
+## 合规
+
+不做这些：
+
+- 把 Gemini 网页端包装成上游模型 API（只能靠自动化网页或复用 Cookie 逆向私有接口，违反条款）。
+- 把任何模型 API 暴露成 MCP 工具（Connected Apps 政策禁止 agent-to-agent 与第三方 API 包装）。
+- 读取 Antigravity 的私有会话存储（格式无文档）。交接只依赖仓库里的公开文件，见 [docs/HANDOFF.md](docs/HANDOFF.md)。
+- 请求、存储或转发用户的 prompt 与对话历史。
+
+## 技术栈
+
+| 层 | 选型 |
+|---|---|
+| 语言 | Go 1.27（单二进制，绑 `127.0.0.1:20130`） |
+| MCP | `github.com/modelcontextprotocol/go-sdk` v1.9.1 |
+| 存储 | `modernc.org/sqlite`（纯 Go，无 CGO） |
+| 面板 | SolidJS + Vite + Tailwind v4，`embed.FS` 内嵌 `webui/dist` |
+| 通知 | `github.com/gen2brain/beeep` |
+| 隧道 | 复用现有 cloudflared 命名隧道（`01668874-de24-43fe-a2a0-05505255947a`） |
+
+## 环境
+
+- 本机 8080 / 3000 端口已被现有 cloudflared ingress 占用，**不要动** `C:\ProgramData\MSI\cloudflared\config.yml` 里的现有规则。桥接器用 20130。
+- 现有隧道以计划任务 `cloudflared-digital-market-dev`（SYSTEM，开机启动）运行。改 ingress 后需 `Restart-ScheduledTask`，会短暂影响 `dev-api.zzkaho.com` 与 `dev.zzkaho.com`。
+- 本项目与 `C:\Code\cyrene-gateway` 无关，不要去改网关。
+
+## 写代码时
+
+- 以本地 `go doc` 为准，不要只信文档：
+  ```bash
+  go doc github.com/modelcontextprotocol/go-sdk/mcp.StreamableHTTPOptions
+  go doc github.com/modelcontextprotocol/go-sdk/mcp.ServerOptions
+  go doc github.com/modelcontextprotocol/go-sdk/mcp.ToolAnnotations
+  go doc github.com/modelcontextprotocol/go-sdk/auth.RequireBearerToken
+  go doc github.com/modelcontextprotocol/go-sdk/oauthex.AuthServerMeta
+  ```
+- 每完成一步更新 [docs/NEXT.md](docs/NEXT.md) 的 M1 验收清单。
+- 遇到与文档不符的平台行为，记进 [docs/PROTOCOL.md](docs/PROTOCOL.md) §7 的坑位清单。
+- 提交前跑 `go vet ./...`、`go test ./...`；前端跑 `pnpm typecheck` 与 `pnpm test`。

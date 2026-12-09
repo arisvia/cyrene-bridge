@@ -1,0 +1,26 @@
+# Build output
+/bin/
+/dist/
+
+# Go
+*.exe
+*.exe~
+*.dll
+*.test
+*.out
+
+# Node
+node_modules/
+webui/dist/
+
+# Local state (never commit)
+.idea/
+.vscode/
+*.local
+.env
+.env.*
+
+# OS
+Thumbs.db
+Desktop.ini
+.DS_Store
