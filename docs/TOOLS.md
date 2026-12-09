@@ -18,17 +18,19 @@ go-sdk 的 `ToolAnnotations` 里 `ReadOnlyHint` 是 `bool`，`DestructiveHint` �
 
 ## 2. 权限键
 
-每个工具归属一个权限键，工作区策略里按权限键设 `allow` / `ask` / `deny`。
+每个工具归属一个权限键。策略按 **(连接, 工作区)** 存储，**查不到行 = 全部 `deny`**（新连接零权限，见 [SECURITY.md](SECURITY.md) §4）。
 
-| 权限键 | 默认 | 覆盖工具 |
-|---|---|---|
-| `read` | `allow` | 工作区状态、目录列表、搜索、读文件、读图片、git 只读 |
-| `write` | `ask` | 写文件、打补丁 |
-| `delete` | `ask` | 删除文件、移到回收站 |
-| `push` | `deny` | `git push`、远端变更 |
-| `command` | `ask` | `run_command`、`stop_command`、`run_task` |
+下表的"授权预设"是面板首次授予某个工作区权限时可选的初始值，不是系统默认值——在你显式授权之前，没有任何工具可用。
 
-高危权限（`delete` / `push` / `command`）在面板里独立显示，即使整体选了"完全放开"也不自动提权。
+| 权限键 | 只读预设 | 常规审批预设 | 完全放开预设 | 覆盖工具 |
+|---|---|---|---|---|
+| `read` | `allow` | `allow` | `allow` | 工作区状态、目录列表、搜索、读文件、读图片、git 只读、读交接 |
+| `write` | `deny` | `ask` | `allow` | 写文件、打补丁、写交接 |
+| `delete` | `deny` | `ask` | `ask` | 删除文件、移到回收站 |
+| `push` | `deny` | `deny` | `ask` | `git push`、远端变更 |
+| `command` | `deny` | `ask` | `ask` | `run_command`、`stop_command`、`run_task` |
+
+高危权限（`delete` / `push` / `command`）在任何预设下都不自动变成 `allow`，需要单独在"更多设置"里逐项打开。
 
 ## 3. 工具清单
 
@@ -78,7 +80,7 @@ go-sdk 的 `ToolAnnotations` 里 `ReadOnlyHint` 是 `bool`，`DestructiveHint` �
 | `git_log` | `read` | `project`, `limit`（≤ 100） | 提交列表：hash、作者、日期、标题 |
 | `git_exec` | `write` / `push` | `project`, `args[]`（argv，非 shell） | 执行结果。`push` / `reset` / `clean` / `checkout --` / `rebase` 映射到 `push` 权限键 |
 
-`git_exec` 用 argv 数组而非命令字符串，避免注入。写类子命令走 `write` 审批，推送类走 `push` 审批（默认 deny）。
+`git_exec` 用 argv 数组而非命令字符串，避免注入。写类子命令走 `write` 审批，推送类走 `push` 审批。`push` 在任何授权预设下都不自动变成 `allow`。
 
 ### 3.5 命令执行（`command`）
 

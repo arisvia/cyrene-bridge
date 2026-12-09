@@ -82,9 +82,12 @@
 | 1 | 公网域名用哪个？ | 新增子域 `bridge.zzkaho.com`，在 Cloudflare DNS 加一条 CNAME 指向 `<隧道ID>.cfargotunnel.com`，并在 `config.yml` ingress 加规则（放在兜底 404 之前）。**改 config.yml 需要重启计划任务**（`Restart-ScheduledTask`），会短暂影响 dev-api / dev。 | ⬜ 待确认 |
 | 2 | 面板是否只允许本机访问？ | 是。`/api/*` 与面板 HTML 仅接受真实来源为 loopback 的请求；其余一律 401。注意 cloudflared 回连时 `RemoteAddr` 恒为 `127.0.0.1`，必须解析 `CF-Connecting-IP` / `X-Forwarded-For` 才能判断真实来源，见 [SECURITY.md](SECURITY.md) §2.1。 | ✅ 已定 |
 | 3 | 审批通知方式 | 面板 SSE + 系统通知（`gen2brain/beeep`）。不做浏览器扩展。 | ✅ 已定 |
-| 4 | 命令执行是否启用 | M4 再做，M1–M3 不碰。`command` 默认 `ask`，`push` 默认 `deny`。 | ✅ 已定 |
+| 4 | 命令执行是否启用 | M4 再做，M1–M3 不碰。授权预设里 `command` 最高到 `ask`，`push` 最高到 `ask`，任何预设都不自动 `allow`。 | ✅ 已定 |
 | 5 | 交接文件路径 | `<工作区>/.agents/handoff.md`，工具显式读写 + 项目根 `AGENTS.md` 规则触发。 | ✅ 已定 |
 | 6 | 状态目录 | `~/.cyrene-bridge/`（Windows 即 `%USERPROFILE%\.cyrene-bridge\`）。不要同步到云盘。 | ✅ 已定 |
+| 7 | 配对是否需要"窗口" | 是。配对窗口默认关闭，需在面板手动打开 10 分钟。窗口关闭时 `/oauth/authorize` 不创建任何记录——这样"知道域名"这一条件彻底失效。 | ✅ 已定 |
+| 8 | 新连接的初始权限 | 零权限。策略按 `(connection_id, workspace_id)` 存，缺行 = 全部 deny。批准配对只给连接身份，工作区权限逐个显式授予。 | ✅ 已定 |
+| 9 | 是否启用 DCR 注册令牌（`-dcr-token`） | 先不启用（Gemini 是否支持带 `initial_access_token` 的 DCR 未核实）。M1 实测后再决定；配对窗口已足够。 | ⬜ M1 后定 |
 
 **决策 1 是唯一的阻塞项**：M1 需要一个稳定的公网 HTTPS origin 来验证 OAuth 流程（`issuer`、`resource`、redirect 白名单、Host 白名单都以它为准）。若暂时不想动现有隧道，可以先用 cloudflared 的 Quick Tunnel（`cloudflared tunnel --url http://127.0.0.1:20130`）拿到临时 `*.trycloudflare.com` 域名做 M1 验证，URL 每次重启都会变，只适合打通链路。
 
@@ -117,25 +120,30 @@
 5. **写 OAuth 授权服务器**（[PROTOCOL.md](PROTOCOL.md) §3–§4）
    - `GET /.well-known/oauth-authorization-server` 与 `GET /.well-known/openid-configuration`：都返回 200 + 同一份 JSON。**必须显式注册，绝不能落到兜底路由。**
    - `GET /.well-known/oauth-protected-resource`（及 `/mcp` 变体）：可用 `auth.ProtectedResourceMetadataHandler`。
-   - `POST /oauth/register`：DCR，校验 redirect URI 白名单。
-   - `GET /oauth/authorize`：配对码审批页（`no-store`、严格 CSP、`X-Frame-Options: DENY`、4 秒自动刷新）。
+   - `POST /oauth/register`：DCR，校验 redirect URI 白名单；按真实 IP 限速。**不要**把它当安全边界（无 client secret）。
+   - `GET /oauth/authorize`：**先查配对窗口**（默认关闭 → 返回提示页，不创建记录）；窗口内才校验参数、限速、生成配对码与 `pairing_requests` 记录。等待页只显示配对码，`no-store`、严格 CSP、`X-Frame-Options: DENY`、4 秒自动刷新。
    - `POST /oauth/token`：`authorization_code`（PKCE S256 校验、code 原子删除防重放）与 `refresh_token`（**原样返回同一 refresh token**）。
    - `POST /oauth/revoke`。
    - `/mcp` 外层包 `auth.RequireBearerToken(verify, &auth.RequireBearerTokenOptions{Scopes: []string{"bridge"}, ResourceMetadataURL: ...})`。
    - 令牌与配对码**只存 SHA-256 哈希**。
-6. **最小面板**：一个 HTML 页 + 两条 API
-   - `GET /api/status`：服务状态、连接列表、待配对列表。
-   - `POST /api/pairing/approve`：批准配对码。
+6. **最小面板**：一个 HTML 页 + 三条 API
+   - `GET /api/status`：服务状态、配对窗口状态、连接列表、待配对列表（含 `client_name` / `client_ip` / `redirect_uri`）。
+   - `POST /api/pairing/open` 与 `POST /api/pairing/close`：开关配对窗口。
+   - `POST /api/pairing/approve`：批准配对码。**批准后不写任何 `policies` 行**——新连接零权限。
+   - `POST /api/policies/grant`：显式授予某个 `(connection_id, workspace_id)` 权限（写 `policies` 行 + `granted_at`）。
    - 面板鉴权：真实来源为 loopback 免登录；其余一律 401（M1 阶段不开放远程面板）。判断逻辑见 [SECURITY.md](SECURITY.md) §2.1。
 7. **写自测脚本** `scripts/m1-selftest.mjs`（或 Go 测试）
    - `GET /.well-known/oauth-authorization-server` → 200 且含必需字段。
    - `POST /oauth/register` → 拿到 `client_id`。
-   - `GET /oauth/authorize?...` → 拿到配对码 → `POST /api/pairing/approve` → 再 GET 拿到 `code`。
+   - `POST /api/pairing/open` → `GET /oauth/authorize?...` → 拿到配对码 → `POST /api/pairing/approve` → 再 GET 拿到 `code`。
+   - **窗口关闭时** `GET /oauth/authorize` → 返回提示页且 `oauth_pending` 表无新增行。
    - `POST /oauth/token`（code + verifier）→ 拿到 token。
    - `POST /mcp`：`initialize` → `tools/list` → `tools/call`，全部 200。
+   - **未授权工作区时** `tools/call` → 明确拒绝（策略查不到行 = deny），不是成功。
    - `POST /oauth/token`（refresh）→ access 换新，**refresh 不变**。
    - 不带 token 的 `POST /mcp` → 401 且带 `WWW-Authenticate`。
    - 错误 `Host` 头 → 421/403。
+   - 连续刷 `/oauth/authorize` → 429（限速生效）。
 8. **本地验证**
    - `npx @modelcontextprotocol/inspector` 连 `http://127.0.0.1:20130/mcp`（Inspector 的 OAuth 流程也能顺带验证）。
    - 跑自测脚本，全绿。
@@ -143,20 +151,26 @@
    - 起隧道（现有隧道加 ingress，或 Quick Tunnel）。
    - `curl https://<域名>/.well-known/oauth-authorization-server` → 200 JSON。
    - Gemini Developer Mode → + 新建 → 填 `https://<域名>/mcp` → 连接。
-   - "Available actions" 里出现工具；Tool Schemas 页显示 Read-only 徽章。
-   - 发一条 `@应用名 看下工作区状态`，Event Log 里 `tools/call` 返回 200。
+   - 连接时**先在面板打开配对窗口**，否则会看到"当前不接受新连接"的提示页。
+   - 批准配对后，"Available actions" 里出现工具；Tool Schemas 页显示 Read-only 徽章。
+   - 在面板里显式授予该工作区 `read` 权限，再发一条 `@应用名 看下工作区状态`，Event Log 里 `tools/call` 返回 200。
+   - 授权前先试一次：`tools/call` 应被明确拒绝（零权限起步）。
 
 ### M1 验收清单
 
 - [ ] well-known 两个 URL 都返回 200 JSON（不落到兜底路由）
 - [ ] `registration_endpoint` 存在且 DCR 可用
+- [ ] **配对窗口关闭时 `/oauth/authorize` 不创建 pending 记录**
+- [ ] **批准配对后不写任何 `policies` 行；未授权工作区调用被拒**
+- [ ] `/oauth/authorize` 限速生效（连续刷返回 429）
+- [ ] 配对等待页只显示配对码，无版本 / 主机 / 工作区信息
 - [ ] 不带 token 的 `/mcp` 返回 401 + `WWW-Authenticate`
 - [ ] 错误 Host 头被拒
 - [ ] 协议版本协商在 `2025-11-25`（Inspector 的 Event Log 可见）
 - [ ] `GET /mcp` 返回 405
 - [ ] refresh 后 refresh token 不变
-- [ ] 令牌在库里只有哈希
-- [ ] Gemini 网页端能列工具并成功调用一次
+- [ ] 令牌与配对码在库里只有哈希
+- [ ] Gemini 网页端能列工具并在显式授权后成功调用一次
 - [ ] 自测脚本全绿（作为后续版本的回归基线）
 
 ## 4. 给新会话的提示

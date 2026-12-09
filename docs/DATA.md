@@ -34,10 +34,14 @@ C:\Code\cyrene-bridge\
 | `-data-dir` | `CYRENE_BRIDGE_DATA_DIR` | `~/.cyrene-bridge` | 状态目录 |
 | `-password` | `CYRENE_BRIDGE_PASSWORD` | 空 | 面板密码；空则首次启动生成并落盘 |
 | `-approval-wait` | `CYRENE_BRIDGE_APPROVAL_WAIT` | `15` | 审批同轮等待秒数（0–45） |
+| `-dcr-token` | `CYRENE_BRIDGE_DCR_TOKEN` | 空 | 可选。设置后 `/oauth/register` 要求 RFC 7591 `initial_access_token` 匹配。Gemini 是否支持带令牌的 DCR 未核实，开启前先实测（见 PROTOCOL.md §4.1） |
+| `-pairing-window` | `CYRENE_BRIDGE_PAIRING_WINDOW` | `600` | 面板打开"允许新连接配对"后的有效秒数。窗口默认关闭 |
 | `-dashboard` | `CYRENE_BRIDGE_DASHBOARD` | 空 | 开发用面板目录；空则用内嵌 |
 | `-v`, `-version` | — | `false` | 打印版本 |
 
 `-origin` 必填（除非仅本机调试）：OAuth 的 `issuer`、`resource`、redirect 白名单、Host 白名单都以它为准，且必须与 Gemini 实际访问的地址完全一致（cloudflared 转发不改路径，只改 Host）。
+
+配对窗口默认关闭（`pairing_state.pairing_open_until = 0`）：未在面板手动打开时，`/oauth/authorize` 直接返回提示页，不创建任何记录。这是"知道域名"这一条件失效的关键。
 
 ## 3. SQLite schema
 
@@ -62,18 +66,46 @@ CREATE TABLE IF NOT EXISTS workspaces (
     created_at INTEGER NOT NULL
 );
 
--- 策略（每个工作区一条）
+-- 策略（每个 连接 × 工作区 一条；缺行 = 全部 deny）
+-- 主键必须含 connection_id：新连接在你显式授权前对任何工作区都没有权限。
 CREATE TABLE IF NOT EXISTS policies (
-    workspace_id TEXT PRIMARY KEY REFERENCES workspaces(id) ON DELETE CASCADE,
-    revision     INTEGER NOT NULL DEFAULT 1,
-    read         TEXT NOT NULL DEFAULT 'allow',
-    write        TEXT NOT NULL DEFAULT 'ask',
-    delete       TEXT NOT NULL DEFAULT 'ask',
-    push         TEXT NOT NULL DEFAULT 'deny',
-    command      TEXT NOT NULL DEFAULT 'ask',
+    connection_id TEXT NOT NULL,
+    workspace_id  TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    revision      INTEGER NOT NULL DEFAULT 1,
+    read          TEXT NOT NULL DEFAULT 'deny',
+    write         TEXT NOT NULL DEFAULT 'deny',
+    delete        TEXT NOT NULL DEFAULT 'deny',
+    push          TEXT NOT NULL DEFAULT 'deny',
+    command       TEXT NOT NULL DEFAULT 'deny',
     command_allow_prefixes TEXT NOT NULL DEFAULT '[]',  -- JSON 数组
-    updated_at   INTEGER NOT NULL
+    granted_at    INTEGER NOT NULL,                     -- 首次显式授权的时间
+    updated_at    INTEGER NOT NULL,
+    PRIMARY KEY (connection_id, workspace_id)
 );
+
+-- 配对窗口：默认关闭。打开后 pairing_open_until 之前才接受新的 /oauth/authorize。
+CREATE TABLE IF NOT EXISTS pairing_state (
+    id                 INTEGER PRIMARY KEY CHECK (id = 1),
+    pairing_open_until INTEGER NOT NULL DEFAULT 0,
+    opened_at          INTEGER,
+    opened_by_ip       TEXT
+);
+-- 预置单行
+INSERT OR IGNORE INTO pairing_state (id, pairing_open_until) VALUES (1, 0);
+
+-- 待配对请求（挂在窗口开关下，便于面板展示与撤销）
+CREATE TABLE IF NOT EXISTS pairing_requests (
+    id           TEXT PRIMARY KEY,        -- pr_<32hex>
+    pending_key  TEXT NOT NULL,           -- 对应 oauth_pending.key
+    client_id    TEXT NOT NULL,
+    client_name  TEXT,                    -- DCR 里的 client_name，仅供面板展示
+    redirect_uri TEXT NOT NULL,
+    client_ip    TEXT,                    -- 真实客户端 IP（CF-Connecting-IP）
+    user_agent   TEXT,
+    created_at   INTEGER NOT NULL,
+    expires_at   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_pairing_expires ON pairing_requests(expires_at);
 
 -- OAuth 客户端（DCR）
 CREATE TABLE IF NOT EXISTS oauth_clients (
@@ -85,7 +117,7 @@ CREATE TABLE IF NOT EXISTS oauth_clients (
     expires_at    INTEGER NOT NULL
 );
 
--- 配对 / 授权请求（pending）
+-- 配对 / 授权请求（pending）。pending_key = SHA256(配对码)
 CREATE TABLE IF NOT EXISTS oauth_pending (
     key         TEXT PRIMARY KEY,         -- SHA256(配对码)
     client_id   TEXT NOT NULL,

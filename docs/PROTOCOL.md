@@ -120,9 +120,15 @@ Gemini                        浏览器（用户）                 cyrene-bridg
 ### 4.1 动态客户端注册（`POST /oauth/register`）
 
 - 校验 `redirect_uris` 全部落在白名单内（见 §4.2），否则返回 `invalid_redirect_uri`。
+- **可选的注册令牌**：设了 `-dcr-token <secret>` 时，要求 RFC 7591 的 `initial_access_token` 与之匹配（常量时间比较），否则返回 `invalid_client_metadata`。这样攻击者即使知道域名也注册不了。
+  - 注意：`registration_endpoint` 字段**仍要**保留在发现 JSON 里（Google 明确要求它存在），只是拒绝无令牌的注册。
+  - 代价：Gemini 平台是否支持带 initial access token 的 DCR 未经核实。开启前先实测；不支持就保持关闭，靠配对窗口兜底。
+- **限速**：按真实客户端 IP（`CF-Connecting-IP`，见 SECURITY.md §2.1）限制，例如每 IP 每小时 10 次、全局每 10 分钟 30 次。超限返回 429。
 - 客户端数量上限（256），记录 TTL 365 天。
 - 返回 `client_id`（随机），`token_endpoint_auth_method` 默认 `none`（公开客户端 + PKCE）。若客户端请求 `client_secret_post`，签发 secret。
 - 用 go-sdk 的 `oauthex.ClientRegistrationMetadata` / `ClientRegistrationResponse` 做编解码。
+
+> **client_id / client_secret 不是安全边界。** MCP 用公开客户端 + PKCE，没有 client secret；即使在 Gemini 的"其他设置"里手填一对预注册凭据，它标识的也是客户端应用而非用户。Gemini-Bridge 的 `register_client` 同样不要求任何凭据。真正拦住未授权访问的是 §4.3 的本机配对。
 
 ### 4.2 Redirect URI 白名单
 
@@ -141,13 +147,40 @@ https://oauth-redirect-test.googleusercontent.com/a/*
 
 ### 4.3 授权端点（`GET /oauth/authorize`）
 
-1. 校验 `client_id` 存在、`redirect_uri` 在白名单、`response_type == code`、`code_challenge` 存在且 `code_challenge_method == S256`、`scope` ⊆ `{bridge}`、`resource` 为空或等于 `https://<域名>/mcp`。
-2. 生成一次性配对码（`secrets` 风格 24 字节 hex），存 pending 记录，TTL 10 分钟。
-3. 返回审批页：显示配对码与请求来源，提示"在面板中确认"。页面带 `Cache-Control: no-store`、`Referrer-Policy: no-referrer`、严格 CSP、`X-Frame-Options: DENY`，并每 4 秒自动刷新。
-4. 面板批准后，pending 记录标记 approved（TTL 缩短到 3 分钟）。
-5. 页面检测到 approved 后，重定向到 `redirect_uri?code=<plain>&state=<state>`。授权码本身存的是哈希，明文只在重定向里出现一次，TTL 3 分钟。
+**第 0 步：配对窗口（默认关闭）**
 
-> 配对码在浏览器里可见且由用户手动搬到面板，这一步的目的是让"谁能连上"必须经过本机确认。不依赖面板会话，因为此时用户还没登录面板。
+读 `pairing_state.pairing_open_until`：
+
+- 未开启或已过期 → 返回提示页："此桥接器当前不接受新连接。请在本机面板打开『允许新连接配对』后再试。"（`200`，不暴露任何内部信息，不创建 pending 记录）。
+- 开启且未过期 → 继续下面的步骤。
+
+窗口由面板打开（`POST /api/pairing/open`），默认 10 分钟，到期自动关闭，也可手动关闭。配对是低频动作，这个摩擦几乎为零，但能让"知道域名"这一条件彻底失效。
+
+**第 1 步：参数校验**
+
+校验 `client_id` 存在、`redirect_uri` 在白名单、`response_type == code`、`code_challenge` 存在且 `code_challenge_method == S256`、`scope` ⊆ `{bridge}`、`resource` 为空或等于 `https://<域名>/mcp`。
+
+**第 2 步：限速与配额**
+
+按真实客户端 IP 限制（每 IP 每 10 分钟 5 次），且 `oauth_pending` 未决数 < 16。否则返回 `429`，避免未决配额被占满导致你自己配不了对。
+
+**第 3 步：生成配对请求**
+
+生成一次性配对码（24 字节 hex），存 `oauth_pending`（key = SHA256(配对码)，TTL 10 分钟）与 `pairing_requests`（含 `client_name`、`client_ip`、`user_agent`，供面板展示"谁在请求"）。
+
+**第 4 步：等待页**
+
+返回等待页：显示配对码，提示"在 Cyrene Bridge 面板中确认"。页面带 `Cache-Control: no-store`、`Referrer-Policy: no-referrer`、严格 CSP（`default-src 'none'; frame-ancestors 'none'`）、`X-Frame-Options: DENY`，并每 4 秒自动刷新。页面**不显示**服务版本、主机名、工作区信息、现有连接数。
+
+**第 5 步：本机批准**
+
+面板批准后，pending 记录标记 approved（TTL 缩短到 3 分钟）。批准时面板必须显示 `client_name`、`client_ip`、`redirect_uri` 供你核对。
+
+**第 6 步：发放授权码**
+
+页面检测到 approved 后，重定向到 `redirect_uri?code=<plain>&state=<state>`。授权码本身存哈希，明文只在重定向里出现一次，TTL 3 分钟。
+
+> 配对码在浏览器里可见且由用户手动搬到面板。这一步的目的是让"谁能连上"必须经过本机确认——不依赖面板会话（此时用户还没登录面板），而是依赖"物理上能操作本机面板"。批准配对**只授予连接身份，不授予任何工作区权限**（见 DATA.md 的 `policies` 表：缺行 = 全部 deny）。
 
 ### 4.4 令牌端点（`POST /oauth/token`）
 
@@ -165,9 +198,17 @@ https://oauth-redirect-test.googleusercontent.com/a/*
 
 **撤销**（`POST /oauth/revoke`）：按 `client_id` 删除该客户端所有 access / refresh / code / pending 记录。
 
-### 4.5 连接身份
+### 4.5 连接身份与零权限起步
 
 每个 owner 批准的关联有独立的 refresh 授权。连接 ID 由 `SHA256(issuer + "/" + refreshKey)` 前 32 位派生，标签形如 `Gemini · 78b697bb`。面板按连接 ID 展示并可单独撤销。
+
+**批准配对只授予连接身份，不授予任何工作区权限。** 策略按 `(connection_id, workspace_id)` 存储，缺行即全部 deny（见 DATA.md 的 `policies` 表）。所以：
+
+- 误批准一个配对码，攻击者拿到的是"能连上但什么都做不了"的连接。
+- 你必须在面板里逐个显式授予工作区权限（`read` / `write` / `delete` / `push` / `command`），授权时才写 `policies` 行并记 `granted_at`。
+- 撤销连接时级联删除其 `policies` 行、待审 `approvals`、运行中的 `jobs`（先终止进程树）。
+
+这一点与 Gemini-Bridge 一致："New connections have no project permissions until you grant them."
 
 ### 4.6 Token 校验（`/mcp`）
 
@@ -186,6 +227,12 @@ func verify(ctx context.Context, token string, _ *http.Request) (*auth.TokenInfo
 ```
 
 工具处理器里通过 `req.Extra.TokenInfo.UserID` 取连接 ID（go-sdk 会把 `TokenInfo` 注入 `RequestExtra`）。
+
+### 4.7 撤销与清理
+
+- `POST /oauth/revoke`：按 `client_id` 删除该客户端所有 access / refresh / code / pending 记录。
+- 面板"断开连接"：删除该 `connection_id` 的全部令牌与 `policies` 行，终止其运行中作业，待审请求标记 `stale`。
+- 后台清理（每 5 分钟）：删除过期的 `oauth_pending`、`oauth_codes`、`oauth_tokens`（access）、`pairing_requests`；`pairing_state.pairing_open_until` 过期即视为关闭（无需写库）。
 
 ## 5. Server instructions
 
@@ -229,3 +276,7 @@ Cyrene Bridge 把这个助手接到用户本机的项目目录、源代码、文
 | 面板兜底路由吞掉 `/mcp` | 用 Go 1.22+ `http.ServeMux` 的模式优先级：`POST /mcp` 比 `GET /{path...}` 更具体 |
 | `X-Frame-Options` / CSP 头 | 只影响面板 HTML 文档，不影响 JSON 端点 |
 | body 大小限制 | MCP 请求体很小，默认上限足够；上传/下载走独立票据端点 |
+| 以为 client_id/secret 能挡住未授权访问 | 不能。公开客户端 + PKCE 无 secret；保护来自本机配对窗口 + 零权限起步（§4.1、§4.3、§4.5） |
+| 策略按工作区存导致新连接自动继承 read 权限 | 策略必须按 `(connection_id, workspace_id)` 存，缺行 = 全部 deny |
+| 未决配对配额被恶意占满，连自己都配不了对 | `/oauth/authorize` 按真实 IP 限速 + 未决上限 16；配对窗口默认关闭 |
+| 配对页泄露服务版本 / 工作区信息 | 等待页只显示配对码，其余一律不显示 |

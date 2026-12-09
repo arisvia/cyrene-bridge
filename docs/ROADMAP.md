@@ -12,16 +12,18 @@
 
 - `go.mod`、配置、SQLite 迁移骨架。
 - `/mcp`：go-sdk Streamable HTTP，`Stateless` + `JSONResponse`，`SupportedProtocolVersions` 收窄到 `2025-11-25` 及以下，`DisableLocalhostProtection` + 自建 Host 白名单。
-- OAuth 授权服务器：`/.well-known/oauth-authorization-server`、`/.well-known/openid-configuration`、`/.well-known/oauth-protected-resource`、DCR、authorize（配对码页）、token（code + refresh 不轮换）、revoke、bearer 校验。
-- 一个只读工具：`workspace_status`（可先返回硬编码数据）。
-- 面板最小页：配对码确认、服务状态、连接列表。
-- `scripts/` 自测：握手 + 完整 OAuth 流程 + 一次 `tools/call`（不需要 Gemini 也能跑通）。
+- OAuth 授权服务器：`/.well-known/oauth-authorization-server`、`/.well-known/openid-configuration`、`/.well-known/oauth-protected-resource`、DCR（按 IP 限速）、authorize（**配对窗口** + 配对码页）、token（code + refresh 不轮换）、revoke、bearer 校验。
+- **配对窗口**（默认关闭，面板手动开 10 分钟）与**零权限起步**（批准配对不写 `policies` 行）。
+- 一个只读工具：`workspace_status`（可先返回硬编码数据，但**必须走 `read` 权限键**，未授权时拒绝）。
+- 面板最小页：配对窗口开关、配对码确认（含 client_name / client_ip / redirect_uri）、连接列表、工作区授权。
+- `scripts/` 自测：握手 + 完整 OAuth 流程 + 一次 `tools/call` + 窗口关闭/限速/零权限的负向用例（不需要 Gemini 也能跑通）。
 
 **验收**
 
 - `npx @modelcontextprotocol/inspector` 连本地 `/mcp`，三个方法都成功。
-- 自测脚本走完 DCR → authorize（模拟批准）→ token → `tools/call`，拿到 200。
-- Gemini Developer Mode 里 "Available actions" 出现工具，Tool Schemas 页显示 Read-only 徽章，Event Log 里 `tools/call` 返回 200。
+- 自测脚本走完 DCR → 开窗口 → authorize（模拟批准）→ token → `tools/call`，拿到 200。
+- 负向用例全绿：窗口关闭时不创建 pending、未授权工作区被拒、连刷 authorize 返回 429。
+- Gemini Developer Mode 里 "Available actions" 出现工具，Tool Schemas 页显示 Read-only 徽章，显式授权后 Event Log 里 `tools/call` 返回 200。
 - 刷新令牌后 access token 换新，refresh token 不变。
 
 **这一步验证掉的风险**：well-known 顺序与兜底路由、Host 保护、协议版本协商、DCR 是否被平台接受、refresh 不轮换是否生效、cloudflared 链路。
@@ -33,11 +35,11 @@
 - 工作区登记（面板表单 + 路径校验）、默认工作区、任务登记。
 - 路径守卫（符号链接解析、Windows 大小写）。
 - `list_directory`、`search_files`、`read_file`、`read_project_files`、`read_image`、`read_handoff`。
-- 策略引擎（只有 `read` 键生效，其余键先一律 deny）。
+- 策略引擎：按 `(connection_id, workspace_id)` 查，缺行 = 全部 deny；M2 只开放 `read` 键的授予与生效，其余键在 M3 之前一律拒绝。
 - 面板：工作区列表、权限总览、活动日志（只读展示）。
 - server instructions 定稿。
 
-**验收**：Gemini 能列目录、搜索、读文件；越界路径被拒并给出可执行的错误信息。
+**验收**：显式授权 `read` 后 Gemini 能列目录、搜索、读文件；未授权的连接什么都看不到；越界路径被拒并给出可执行的错误信息。
 
 ## M3 · 写工具 + 审批引擎
 
@@ -76,12 +78,14 @@
 | 风险 | 概率 | 对策 |
 |---|---|---|
 | Gemini 网页端账号无 Developer Mode 入口 | 中 | M1 第一件事就是实测；没有则整个方案不成立，早发现早转向 |
-| 平台对自建 DCR 的接受度不稳定 | 中 | 备选：控制台手填 client id/secret（截图里"其他设置"），AS 同时支持 `client_secret_post` |
+| 平台对自建 DCR 的接受度不稳定 | 中 | 备选：控制台手填 client id/secret（截图里"其他设置"），AS 同时支持 `client_secret_post`。注意这只是预注册凭据，不构成访问控制——保护仍来自配对窗口 + 零权限起步 |
 | Cloudflare 125 秒读超时打断长工具调用 | 高 | 审批窗口 ≤ 45 秒；长命令转后台作业；大结果服务端截断 |
 | go-sdk 版本升级改变 Streamable 行为 | 低 | 锁 `v1.9.1`；M1 自测脚本作为回归基线 |
 | 平台拒绝 `run_command` 这类通用执行器 | 低（自用） | 自用不受审核约束；若要发布，改成白名单任务 + 去掉自由命令 |
 | 模型循环调用耗尽额度 | 中 | LoopGuard：同一工具 + 同一参数重复 N 次自动打断并返回提示 |
-| 提示注入诱导危险操作 | 中 | 写/删/推送/命令默认 ask；高危单独标红；全量审计 |
+| 提示注入诱导危险操作 | 中 | 未授权即全部 deny；授权预设里写/删/推送/命令最高只到 `ask`；高危单独标红；全量审计 |
+| 误批准配对码导致未授权访问 | 中 | 零权限起步：批准配对只给连接身份，工作区权限需逐个显式授予；配对窗口默认关闭 |
+| 攻击者刷 `/oauth/authorize` 占满未决配额 | 中 | 按真实 IP 限速 + 未决上限 16 + 窗口关闭时不创建记录 |
 
 ## 估算
 

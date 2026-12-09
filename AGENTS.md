@@ -33,10 +33,14 @@
 
 - `/mcp` 外层必须包 `auth.RequireBearerToken`。
 - access / refresh / authorization code / 配对码在库里**只存 SHA-256 哈希**。
-- 新连接的策略默认全 deny（`read=allow`，`write=ask`，`delete=ask`，`push=deny`，`command=ask`）。
+- **配对窗口默认关闭**：未在面板手动打开时，`/oauth/authorize` 直接返回提示页，不创建 pending 记录。
+- **批准配对只授予连接身份，不授予工作区权限。** 策略按 `(connection_id, workspace_id)` 存储，**缺行 = 全部 deny**，不要给默认值。`workspace_status` 也走 `read` 权限键。
+- **client_id / client_secret 不是安全边界**（公开客户端 + PKCE 无 secret）。保护来自配对窗口 + 本机批准 + 零权限起步。
 - 面板 `/api/*` 与 HTML 仅接受真实来源为 loopback 的请求；其余一律 401。cloudflared 回连时 `RemoteAddr` 恒为 `127.0.0.1`，必须解析 `CF-Connecting-IP` / `X-Forwarded-For` 判断真实来源，见 [docs/SECURITY.md](docs/SECURITY.md) §2.1。
 - 路径守卫必须在 `filepath.EvalSymlinks` 之后校验前缀；Windows 下用 `filepath.Rel` 判断，避免大小写与前缀误判。
 - 审计日志**不记录**文件内容、命令输出全文、用户 prompt、对话历史。
+- `/oauth/register` 与 `/oauth/authorize` 按真实客户端 IP 限速（`CF-Connecting-IP`），避免未决配额被占满。
+- 配对等待页只显示配对码，不显示服务版本、主机名、工作区信息、连接数。
 
 ## 合规
 
