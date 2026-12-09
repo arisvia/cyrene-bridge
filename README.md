@@ -9,12 +9,13 @@ Antigravity 额度用完时，在同一个仓库里切到 Gemini 网页端接着
 
 ## 当前状态
 
-**仅规划阶段，尚未写任何代码。** 从 [docs/NEXT.md](docs/NEXT.md) 开始。
+**仅规划阶段，尚未写任何代码。** 开工先看 [docs/OPENING.md](docs/OPENING.md)（新会话开场白，可直接粘贴），再从 [docs/NEXT.md](docs/NEXT.md) 开始。
 
 ## 文档
 
 | 文件 | 内容 |
 |---|---|
+| [docs/OPENING.md](docs/OPENING.md) | **新会话开场白**（直接粘贴）+ 本次会话已完成的事 |
 | [docs/NEXT.md](docs/NEXT.md) | **新会话第一站**：已核实的环境事实、开工步骤、决策点 |
 | [docs/PLAN.md](docs/PLAN.md) | 目标、非目标、架构、合规边界 |
 | [docs/PROTOCOL.md](docs/PROTOCOL.md) | Gemini 侧协议硬约束、OAuth 授权服务器设计 |

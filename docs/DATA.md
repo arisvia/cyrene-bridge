@@ -30,7 +30,7 @@ C:\Code\cyrene-bridge\
 |---|---|---|---|
 | `-host` | `CYRENE_BRIDGE_HOST` | `127.0.0.1` | 绑定地址。**默认只绑 loopback**，由 cloudflared 回连 |
 | `-port` | `CYRENE_BRIDGE_PORT` | `20130` | 端口（8080/3000 已被现有隧道占用） |
-| `-origin` | `CYRENE_BRIDGE_ORIGIN` | 空 | 公网 HTTPS origin，如 `https://bridge.zzkaho.com`。OAuth issuer 与 Host 白名单都依赖它 |
+| `-origin` | `CYRENE_BRIDGE_ORIGIN` | 空 | 公网 HTTPS origin，本项目用 `https://bridge.zzkaho.cloud`。OAuth issuer 与 Host 白名单都依赖它 |
 | `-data-dir` | `CYRENE_BRIDGE_DATA_DIR` | `~/.cyrene-bridge` | 状态目录 |
 | `-password` | `CYRENE_BRIDGE_PASSWORD` | 空 | 面板密码；空则首次启动生成并落盘 |
 | `-approval-wait` | `CYRENE_BRIDGE_APPROVAL_WAIT` | `15` | 审批同轮等待秒数（0–45） |

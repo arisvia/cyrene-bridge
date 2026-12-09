@@ -36,11 +36,11 @@ handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return
 
 go-sdk 默认：请求从 loopback 地址（`127.0.0.1`、`[::1]`）进来但 `Host` 头不是 localhost 时，返回 `403 Forbidden`。
 
-走 cloudflared 回连 `127.0.0.1:20130` 时，`Host` 是公网域名（`bridge.zzkaho.com`），**默认配置会被直接拒绝**。
+走 cloudflared 回连 `127.0.0.1:20130` 时，`Host` 是公网域名（`bridge.zzkaho.cloud`），**默认配置会被直接拒绝**。
 
 因此设 `DisableLocalhostProtection: true`，并自己实现 Host 白名单中间件：
 
-- 允许：`-origin` 配置的 host（例 `bridge.zzkaho.com`）、`127.0.0.1:20130`、`localhost:20130`、`[::1]:20130`。
+- 允许：`-origin` 配置的 host（`bridge.zzkaho.cloud`）、`127.0.0.1:20130`、`localhost:20130`、`[::1]:20130`。
 - 拒绝其余一切 `Host`（返回 421 Misdirected Request 或 403）。
 - 不得依赖 `X-Forwarded-Host`（cloudflared 会带，但外部客户端也能伪造）。
 

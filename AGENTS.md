@@ -60,12 +60,15 @@
 | 存储 | `modernc.org/sqlite`（纯 Go，无 CGO） |
 | 面板 | SolidJS + Vite + Tailwind v4，`embed.FS` 内嵌 `webui/dist` |
 | 通知 | `github.com/gen2brain/beeep` |
-| 隧道 | 复用现有 cloudflared 命名隧道（`01668874-de24-43fe-a2a0-05505255947a`） |
+| 隧道 | 复用现有 cloudflared 命名隧道（`01668874-de24-43fe-a2a0-05505255947a`），域名 `bridge.zzkaho.cloud` |
 
 ## 环境
 
-- 本机 8080 / 3000 端口已被现有 cloudflared ingress 占用，**不要动** `C:\ProgramData\MSI\cloudflared\config.yml` 里的现有规则。桥接器用 20130。
-- 现有隧道以计划任务 `cloudflared-digital-market-dev`（SYSTEM，开机启动）运行。改 ingress 后需 `Restart-ScheduledTask`，会短暂影响 `dev-api.zzkaho.com` 与 `dev.zzkaho.com`。
+- **域名是 `bridge.zzkaho.cloud`**（`.com` 留给标准业务，其他业务统一用 `.cloud`）。启动时 `-origin https://bridge.zzkaho.cloud`。
+- 本机 8080 / 3000 端口已被现有 cloudflared ingress 占用，**不要动** `C:\ProgramData\MSI\cloudflared\config.yml` 里 `dev-api.zzkaho.com` / `dev.zzkaho.com` 这两条。桥接器用 20130，新增规则见 [docs/NEXT.md](docs/NEXT.md) §1.3.2。
+- 现有隧道以计划任务 `cloudflared-digital-market-dev`（SYSTEM，开机启动）运行。改 ingress 后需 `Restart-ScheduledTask`（管理员权限），会短暂影响两个 dev 站点。**不要擅自重启它**——由用户决定时机。
+- 本机没有 `~/.cloudflared/cert.pem`，DNS 记录只能在 Cloudflare 面板加，`cloudflared tunnel route dns` 用不了。
+- 本机 DNS 被 sing-box TUN 接管（fake IP 段 `198.18.x.x`）。**排查域名一律用 DoH**（`https://cloudflare-dns.com/dns-query`），`nslookup` / `curl` 的解析结果不可信。
 - 本项目与 `C:\Code\cyrene-gateway` 无关，不要去改网关。
 
 ## 写代码时

@@ -1,6 +1,7 @@
 # NEXT
 
 **新会话从这里开始。** 本文件记录已核实的环境事实、待决策项、以及 M1 的具体开工步骤。
+开场白（可直接粘贴）在 [OPENING.md](OPENING.md)。
 
 规划文档在同目录，从 [PLAN.md](PLAN.md) 读起。
 
@@ -27,7 +28,7 @@
 - 二进制：`C:\ProgramData\MSI\cloudflared\cloudflared.exe`
 - 配置：`C:\ProgramData\MSI\cloudflared\config.yml`
 - 隧道 ID（从 token 解出）：`01668874-de24-43fe-a2a0-05505255947a`
-- 现有 ingress（**不要动**）：
+- 现有 ingress（**不要动这两条**）：
 
   ```yaml
   ingress:
@@ -40,6 +41,68 @@
 
 - token 模式 + 本地 config.yml 的 ingress 是生效的：两个现有域名返回 502（请求到达本地 origin，只是 8080/3000 没起），而非 404 或 530。
 - 端口占用：8080、3000 已被占用。**20130 空闲**（已确认），用 `-port 20130`。
+- **本机没有 `~/.cloudflared/cert.pem`**：隧道是纯 token 模式，没有 origin cert 登录。所以 DNS 记录只能在 Cloudflare 面板里加，`cloudflared tunnel route dns` 在本机用不了（隧道 token 也没有 DNS 编辑权限）。
+- 注意本机 DNS 被 sing-box TUN 接管（`dev-api.zzkaho.com` 解析到 `198.18.13.59` 这类 fake IP）。**排查域名问题一律用 DoH**，例如：
+  ```bash
+  curl -sS -H 'accept: application/dns-json' \
+    'https://cloudflare-dns.com/dns-query?name=bridge.zzkaho.cloud&type=A' | jq
+  ```
+  否则 `curl` / `nslookup` 的结果不可信。
+
+### 1.3.1 域名（已确认）
+
+- **本项目用 `bridge.zzkaho.cloud`。** `.com` 留给标准业务，其他业务统一用 `.cloud`。
+- `zzkaho.cloud` 与 `zzkaho.com` 在同一个 Cloudflare 账号（NS 都是 `everton.ns.cloudflare.com` / `hadlee.ns.cloudflare.com`）。
+- `bridge.zzkaho.cloud` 目前不存在（NXDOMAIN），需新建。
+
+### 1.3.2 接入步骤（用户手动执行，一次性）
+
+**第 1 步：Cloudflare 面板加 DNS 记录**
+
+进入 `zzkaho.cloud` zone → DNS → 添加记录：
+
+| 类型 | 名称 | 目标 | 代理 |
+|---|---|---|---|
+| CNAME | `bridge` | `01668874-de24-43fe-a2a0-05505255947a.cfargotunnel.com` | 已启用（橙色云） |
+
+**第 2 步：ingress 加一条规则**（`C:\ProgramData\MSI\cloudflared\config.yml`）
+
+在两条现有规则**之后**、兜底 404 **之前**插入：
+
+```yaml
+  - hostname: bridge.zzkaho.cloud
+    service: http://localhost:20130
+```
+
+完整结果：
+
+```yaml
+ingress:
+  - hostname: dev-api.zzkaho.com
+    service: http://localhost:8080
+  - hostname: dev.zzkaho.com
+    service: http://localhost:3000
+  - hostname: bridge.zzkaho.cloud
+    service: http://localhost:20130
+  - service: http_status:404
+```
+
+**第 3 步：重启隧道**（需管理员权限）
+
+```powershell
+Restart-ScheduledTask -TaskName 'cloudflared-digital-market-dev'
+```
+
+会短暂中断 `dev-api.zzkaho.com` 与 `dev.zzkaho.com`（秒级）。改完可用 `cloudflared tunnel ingress validate --config C:\ProgramData\MSI\cloudflared\config.yml` 先校验。
+
+**第 4 步：验证 DNS 已生效**（用 DoH，别用本机 DNS）
+
+```bash
+curl -sS -H 'accept: application/dns-json' \
+  'https://cloudflare-dns.com/dns-query?name=bridge.zzkaho.cloud&type=A' | jq
+```
+
+`Status: 0` 且有 Answer 即生效。桥接器未启动时 `curl https://bridge.zzkaho.cloud/` 返回 502 属正常（请求到达本地 origin）。
 
 ### 1.4 go-sdk ✅
 
@@ -79,7 +142,7 @@
 
 | # | 问题 | 建议 | 状态 |
 |---|---|---|---|
-| 1 | 公网域名用哪个？ | 新增子域 `bridge.zzkaho.com`，在 Cloudflare DNS 加一条 CNAME 指向 `<隧道ID>.cfargotunnel.com`，并在 `config.yml` ingress 加规则（放在兜底 404 之前）。**改 config.yml 需要重启计划任务**（`Restart-ScheduledTask`），会短暂影响 dev-api / dev。 | ⬜ 待确认 |
+| 1 | 公网域名用哪个？ | **`bridge.zzkaho.cloud`**（已定）。`.com` 留给标准业务。接入步骤见 §1.3.2。 | ✅ 已定 |
 | 2 | 面板是否只允许本机访问？ | 是。`/api/*` 与面板 HTML 仅接受真实来源为 loopback 的请求；其余一律 401。注意 cloudflared 回连时 `RemoteAddr` 恒为 `127.0.0.1`，必须解析 `CF-Connecting-IP` / `X-Forwarded-For` 才能判断真实来源，见 [SECURITY.md](SECURITY.md) §2.1。 | ✅ 已定 |
 | 3 | 审批通知方式 | 面板 SSE + 系统通知（`gen2brain/beeep`）。不做浏览器扩展。 | ✅ 已定 |
 | 4 | 命令执行是否启用 | M4 再做，M1–M3 不碰。授权预设里 `command` 最高到 `ask`，`push` 最高到 `ask`，任何预设都不自动 `allow`。 | ✅ 已定 |
@@ -89,7 +152,9 @@
 | 8 | 新连接的初始权限 | 零权限。策略按 `(connection_id, workspace_id)` 存，缺行 = 全部 deny。批准配对只给连接身份，工作区权限逐个显式授予。 | ✅ 已定 |
 | 9 | 是否启用 DCR 注册令牌（`-dcr-token`） | 先不启用（Gemini 是否支持带 `initial_access_token` 的 DCR 未核实）。M1 实测后再决定；配对窗口已足够。 | ⬜ M1 后定 |
 
-**决策 1 是唯一的阻塞项**：M1 需要一个稳定的公网 HTTPS origin 来验证 OAuth 流程（`issuer`、`resource`、redirect 白名单、Host 白名单都以它为准）。若暂时不想动现有隧道，可以先用 cloudflared 的 Quick Tunnel（`cloudflared tunnel --url http://127.0.0.1:20130`）拿到临时 `*.trycloudflare.com` 域名做 M1 验证，URL 每次重启都会变，只适合打通链路。
+**决策 1 已定，剩下的是执行 §1.3.2 的三步**（DNS 记录 + ingress 规则 + 重启隧道）。M1 的公网验证依赖它，但 M1 的第 1–8 步（骨架、OAuth、自测脚本、本地 Inspector 验证）**不需要域名**，可以先做。
+
+若想先不动现有隧道，也可以用 Quick Tunnel 临时验证（`cloudflared tunnel --url http://127.0.0.1:20130`），URL 每次重启都变，只适合打通链路。
 
 ## 3. M1 开工步骤
 
@@ -97,7 +162,7 @@
 
 ### 步骤
 
-1. **确认决策 1**（域名），或决定先用 Quick Tunnel。
+1. **域名接入**：按 §1.3.2 执行（Cloudflare 面板加 CNAME + `config.yml` 加 ingress + 重启隧道）。这一步由用户手动做，**不阻塞**下面第 2–8 步。
 2. **初始化 Go 模块**
    ```bash
    cd C:\Code\cyrene-bridge
@@ -147,10 +212,10 @@
 8. **本地验证**
    - `npx @modelcontextprotocol/inspector` 连 `http://127.0.0.1:20130/mcp`（Inspector 的 OAuth 流程也能顺带验证）。
    - 跑自测脚本，全绿。
-9. **公网验证**
-   - 起隧道（现有隧道加 ingress，或 Quick Tunnel）。
-   - `curl https://<域名>/.well-known/oauth-authorization-server` → 200 JSON。
-   - Gemini Developer Mode → + 新建 → 填 `https://<域名>/mcp` → 连接。
+9. **公网验证**（需先完成第 1 步）
+   - 桥接器以 `-origin https://bridge.zzkaho.cloud` 启动。
+   - `curl https://bridge.zzkaho.cloud/.well-known/oauth-authorization-server` → 200 JSON。
+   - Gemini Developer Mode → + 新建 → 填 `https://bridge.zzkaho.cloud/mcp` → 连接（"其他设置"里的 Client ID / Secret **留空**，见 PROTOCOL.md §4.1）。
    - 连接时**先在面板打开配对窗口**，否则会看到"当前不接受新连接"的提示页。
    - 批准配对后，"Available actions" 里出现工具；Tool Schemas 页显示 Read-only 徽章。
    - 在面板里显式授予该工作区 `read` 权限，再发一条 `@应用名 看下工作区状态`，Event Log 里 `tools/call` 返回 200。
