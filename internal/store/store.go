@@ -1,0 +1,983 @@
+// Package store owns the SQLite database: migrations, OAuth records, the
+// pairing window and per-(connection, workspace) policies.
+//
+// Every secret that reaches the database is a SHA-256 hash; plaintext tokens
+// and codes exist only in the HTTP response that created them.
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	_ "modernc.org/sqlite" // pure-Go driver, no CGO
+)
+
+// ErrNotFound is returned when a lookup finds no row.
+var ErrNotFound = errors.New("not found")
+
+// Store is a handle on the state database.
+type Store struct {
+	db *sql.DB
+}
+
+// Open creates the state directory if needed, opens the database and applies
+// migrations.
+func Open(ctx context.Context, dataDir string) (*Store, error) {
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		return nil, fmt.Errorf("create data dir: %w", err)
+	}
+	path := filepath.Join(dataDir, "data.sqlite")
+	dsn := "file:" + filepath.ToSlash(path) +
+		"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)"
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite: %w", err)
+	}
+	// One writer only: the modernc driver serialises writes anyway, and this
+	// keeps "read a row, then decide" sequences free of SQLITE_BUSY surprises.
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	if err := db.PingContext(ctx); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("ping sqlite: %w", err)
+	}
+	s := &Store{db: db}
+	if err := s.migrate(ctx); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+// Close releases the database handle.
+func (s *Store) Close() error { return s.db.Close() }
+
+// DB exposes the handle for packages that need ad-hoc queries.
+func (s *Store) DB() *sql.DB { return s.db }
+
+const schema = `
+CREATE TABLE IF NOT EXISTS _meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+
+CREATE TABLE IF NOT EXISTS settings (
+    id   INTEGER PRIMARY KEY CHECK (id = 1),
+    data TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS workspaces (
+    id         TEXT PRIMARY KEY,
+    path       TEXT NOT NULL UNIQUE,
+    is_default INTEGER NOT NULL DEFAULT 0,
+    tasks_json TEXT NOT NULL DEFAULT '{}',
+    created_at INTEGER NOT NULL
+);
+
+-- One row per (connection, workspace). No row means every permission is deny.
+CREATE TABLE IF NOT EXISTS policies (
+    connection_id TEXT NOT NULL,
+    workspace_id  TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    revision      INTEGER NOT NULL DEFAULT 1,
+    read          TEXT NOT NULL DEFAULT 'deny',
+    write         TEXT NOT NULL DEFAULT 'deny',
+    "delete"      TEXT NOT NULL DEFAULT 'deny',
+    push          TEXT NOT NULL DEFAULT 'deny',
+    command       TEXT NOT NULL DEFAULT 'deny',
+    command_allow_prefixes TEXT NOT NULL DEFAULT '[]',
+    granted_at    INTEGER NOT NULL,
+    updated_at    INTEGER NOT NULL,
+    PRIMARY KEY (connection_id, workspace_id)
+);
+
+-- Pairing window: closed by default (pairing_open_until = 0).
+CREATE TABLE IF NOT EXISTS pairing_state (
+    id                 INTEGER PRIMARY KEY CHECK (id = 1),
+    pairing_open_until INTEGER NOT NULL DEFAULT 0,
+    opened_at          INTEGER,
+    opened_by_ip       TEXT
+);
+INSERT OR IGNORE INTO pairing_state (id, pairing_open_until) VALUES (1, 0);
+
+CREATE TABLE IF NOT EXISTS pairing_requests (
+    id           TEXT PRIMARY KEY,
+    pending_key  TEXT NOT NULL,
+    client_id    TEXT NOT NULL,
+    client_name  TEXT,
+    redirect_uri TEXT NOT NULL,
+    client_ip    TEXT,
+    user_agent   TEXT,
+    created_at   INTEGER NOT NULL,
+    expires_at   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_pairing_expires ON pairing_requests(expires_at);
+
+CREATE TABLE IF NOT EXISTS oauth_clients (
+    client_id          TEXT PRIMARY KEY,
+    client_secret_hash TEXT,
+    redirect_uris      TEXT NOT NULL,
+    metadata_json      TEXT NOT NULL,
+    created_at         INTEGER NOT NULL,
+    expires_at         INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS oauth_pending (
+    key         TEXT PRIMARY KEY,
+    client_id   TEXT NOT NULL,
+    params_json TEXT NOT NULL,
+    approved    INTEGER NOT NULL DEFAULT 0,
+    expires_at  INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_pending_expires ON oauth_pending(expires_at);
+
+CREATE TABLE IF NOT EXISTS oauth_codes (
+    key         TEXT PRIMARY KEY,
+    client_id   TEXT NOT NULL,
+    params_json TEXT NOT NULL,
+    expires_at  INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS oauth_tokens (
+    kind          TEXT NOT NULL,
+    key           TEXT NOT NULL,
+    client_id     TEXT NOT NULL,
+    connection_id TEXT NOT NULL,
+    scopes        TEXT NOT NULL,
+    resource      TEXT NOT NULL,
+    expires_at    INTEGER NOT NULL,
+    PRIMARY KEY (kind, key)
+);
+CREATE INDEX IF NOT EXISTS idx_tokens_conn ON oauth_tokens(connection_id);
+CREATE INDEX IF NOT EXISTS idx_tokens_client ON oauth_tokens(client_id);
+
+CREATE TABLE IF NOT EXISTS approvals (
+    id                 TEXT PRIMARY KEY,
+    connection_id      TEXT NOT NULL,
+    workspace_id       TEXT NOT NULL,
+    session_key        TEXT,
+    action             TEXT NOT NULL,
+    permission_key     TEXT NOT NULL,
+    risk               TEXT NOT NULL DEFAULT 'normal',
+    targets_json       TEXT NOT NULL,
+    payload_json       TEXT NOT NULL,
+    diff               TEXT,
+    impact             TEXT,
+    command            TEXT,
+    cwd                TEXT,
+    allow_options_json TEXT NOT NULL DEFAULT '[]',
+    policy_revision    INTEGER NOT NULL,
+    status             TEXT NOT NULL DEFAULT 'pending',
+    decision           TEXT,
+    result_json        TEXT,
+    created_at         INTEGER NOT NULL,
+    expires_at         INTEGER NOT NULL,
+    decided_at         INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_approvals_status ON approvals(status, expires_at);
+
+CREATE TABLE IF NOT EXISTS jobs (
+    id            TEXT PRIMARY KEY,
+    connection_id TEXT NOT NULL,
+    workspace_id  TEXT NOT NULL,
+    command       TEXT NOT NULL,
+    argv_json     TEXT,
+    cwd           TEXT NOT NULL,
+    status        TEXT NOT NULL,
+    exit_code     INTEGER,
+    log_path      TEXT NOT NULL,
+    started_at    INTEGER NOT NULL,
+    ended_at      INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS audit (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    at             INTEGER NOT NULL,
+    connection_id  TEXT,
+    workspace_id   TEXT,
+    tool           TEXT NOT NULL,
+    permission_key TEXT,
+    risk           TEXT,
+    args_summary   TEXT NOT NULL,
+    outcome        TEXT NOT NULL,
+    approval_id    TEXT,
+    duration_ms    INTEGER,
+    exit_code      INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_audit_at ON audit(at DESC);
+
+CREATE TABLE IF NOT EXISTS trash (
+    id           TEXT PRIMARY KEY,
+    workspace_id TEXT NOT NULL,
+    orig_path    TEXT NOT NULL,
+    trash_path   TEXT NOT NULL,
+    deleted_at   INTEGER NOT NULL
+);
+`
+
+func (s *Store) migrate(ctx context.Context) error {
+	if _, err := s.db.ExecContext(ctx, schema); err != nil {
+		return fmt.Errorf("apply schema: %w", err)
+	}
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO _meta (key, value) VALUES ('schema_version', '1')
+		 ON CONFLICT(key) DO UPDATE SET value = excluded.value`)
+	if err != nil {
+		return fmt.Errorf("record schema version: %w", err)
+	}
+	return nil
+}
+
+func now() int64 { return time.Now().Unix() }
+
+// ---------------------------------------------------------------- workspaces
+
+// Workspace is a registered project directory.
+type Workspace struct {
+	ID        string `json:"id"`
+	Path      string `json:"path"`
+	IsDefault bool   `json:"is_default"`
+	CreatedAt int64  `json:"created_at"`
+}
+
+// ListWorkspaces returns every registered workspace, default first.
+func (s *Store) ListWorkspaces(ctx context.Context) ([]Workspace, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, path, is_default, created_at FROM workspaces ORDER BY is_default DESC, id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Workspace
+	for rows.Next() {
+		var w Workspace
+		if err := rows.Scan(&w.ID, &w.Path, &w.IsDefault, &w.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, w)
+	}
+	return out, rows.Err()
+}
+
+// GetWorkspace looks up a single workspace by id.
+func (s *Store) GetWorkspace(ctx context.Context, id string) (*Workspace, error) {
+	var w Workspace
+	err := s.db.QueryRowContext(ctx,
+		`SELECT id, path, is_default, created_at FROM workspaces WHERE id = ?`, id).
+		Scan(&w.ID, &w.Path, &w.IsDefault, &w.CreatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &w, nil
+}
+
+// AddWorkspace registers a workspace. Registering a workspace grants nothing:
+// permissions live in policies and are per (connection, workspace).
+func (s *Store) AddWorkspace(ctx context.Context, id, path string, isDefault bool) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if isDefault {
+		if _, err := tx.ExecContext(ctx, `UPDATE workspaces SET is_default = 0`); err != nil {
+			return err
+		}
+	}
+	_, err = tx.ExecContext(ctx,
+		`INSERT INTO workspaces (id, path, is_default, created_at) VALUES (?, ?, ?, ?)
+		 ON CONFLICT(id) DO UPDATE SET path = excluded.path, is_default = excluded.is_default`,
+		id, path, isDefault, now())
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// ------------------------------------------------------------------ policies
+
+// Permission keys.
+const (
+	PermRead    = "read"
+	PermWrite   = "write"
+	PermDelete  = "delete"
+	PermPush    = "push"
+	PermCommand = "command"
+)
+
+// Decisions.
+const (
+	DecisionAllow = "allow"
+	DecisionAsk   = "ask"
+	DecisionDeny  = "deny"
+)
+
+// Policy is one (connection, workspace) grant.
+type Policy struct {
+	ConnectionID string
+	WorkspaceID  string
+	Revision     int64
+	Read         string
+	Write        string
+	Delete       string
+	Push         string
+	Command      string
+	GrantedAt    int64
+	UpdatedAt    int64
+}
+
+// Perm returns the decision stored for a permission key.
+func (p *Policy) Perm(key string) string {
+	switch key {
+	case PermRead:
+		return p.Read
+	case PermWrite:
+		return p.Write
+	case PermDelete:
+		return p.Delete
+	case PermPush:
+		return p.Push
+	case PermCommand:
+		return p.Command
+	}
+	return DecisionDeny
+}
+
+func validPermKey(key string) bool {
+	switch key {
+	case PermRead, PermWrite, PermDelete, PermPush, PermCommand:
+		return true
+	}
+	return false
+}
+
+// GetPolicy returns the grant for (connection, workspace). A missing row is
+// reported as ErrNotFound and must be treated as deny-all: approving a pairing
+// never writes a row here.
+func (s *Store) GetPolicy(ctx context.Context, connectionID, workspaceID string) (*Policy, error) {
+	var p Policy
+	err := s.db.QueryRowContext(ctx, `
+		SELECT connection_id, workspace_id, revision, read, write, "delete", push, command, granted_at, updated_at
+		FROM policies WHERE connection_id = ? AND workspace_id = ?`, connectionID, workspaceID).
+		Scan(&p.ConnectionID, &p.WorkspaceID, &p.Revision, &p.Read, &p.Write, &p.Delete,
+			&p.Push, &p.Command, &p.GrantedAt, &p.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &p, nil
+}
+
+// ListPolicies returns every grant for one connection.
+func (s *Store) ListPolicies(ctx context.Context, connectionID string) ([]Policy, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT connection_id, workspace_id, revision, read, write, "delete", push, command, granted_at, updated_at
+		FROM policies WHERE connection_id = ? ORDER BY workspace_id`, connectionID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Policy
+	for rows.Next() {
+		var p Policy
+		if err := rows.Scan(&p.ConnectionID, &p.WorkspaceID, &p.Revision, &p.Read, &p.Write,
+			&p.Delete, &p.Push, &p.Command, &p.GrantedAt, &p.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+// GrantPermission explicitly grants one permission key for (connection,
+// workspace), creating the policy row on first grant. It never touches any
+// other key, so granting `read` leaves write/delete/push/command at deny.
+func (s *Store) GrantPermission(ctx context.Context, connectionID, workspaceID, permKey, decision string) (int64, error) {
+	if !validPermKey(permKey) {
+		return 0, fmt.Errorf("unknown permission key %q", permKey)
+	}
+	if decision != DecisionAllow && decision != DecisionAsk && decision != DecisionDeny {
+		return 0, fmt.Errorf("invalid decision %q", decision)
+	}
+	// permKey is validated against a fixed set above, so this interpolation
+	// cannot carry caller-controlled SQL.
+	stmt := fmt.Sprintf(`
+		INSERT INTO policies (connection_id, workspace_id, "%[1]s", granted_at, updated_at)
+		VALUES (?, ?, ?, ?, ?)
+		ON CONFLICT(connection_id, workspace_id) DO UPDATE SET
+			"%[1]s" = excluded."%[1]s",
+			revision = policies.revision + 1,
+			updated_at = excluded.updated_at`, permKey)
+	if _, err := s.db.ExecContext(ctx, stmt, connectionID, workspaceID, decision, now(), now()); err != nil {
+		return 0, err
+	}
+	p, err := s.GetPolicy(ctx, connectionID, workspaceID)
+	if err != nil {
+		return 0, err
+	}
+	return p.Revision, nil
+}
+
+// RevokePolicy removes the whole grant for (connection, workspace).
+func (s *Store) RevokePolicy(ctx context.Context, connectionID, workspaceID string) error {
+	_, err := s.db.ExecContext(ctx,
+		`DELETE FROM policies WHERE connection_id = ? AND workspace_id = ?`, connectionID, workspaceID)
+	return err
+}
+
+// ----------------------------------------------------------- pairing window
+
+// PairingState describes the pairing window.
+type PairingState struct {
+	OpenUntil int64  `json:"open_until"`
+	OpenedAt  int64  `json:"opened_at"`
+	OpenedBy  string `json:"opened_by"`
+}
+
+// PairingOpen reports whether the window currently accepts new pairings.
+func (ps PairingState) PairingOpen() bool { return ps.OpenUntil > now() }
+
+// PairingState reads the single pairing_state row.
+func (s *Store) PairingState(ctx context.Context) (PairingState, error) {
+	var ps PairingState
+	var openedAt sql.NullInt64
+	var openedBy sql.NullString
+	err := s.db.QueryRowContext(ctx,
+		`SELECT pairing_open_until, opened_at, opened_by_ip FROM pairing_state WHERE id = 1`).
+		Scan(&ps.OpenUntil, &openedAt, &openedBy)
+	if err != nil {
+		return ps, err
+	}
+	if openedAt.Valid {
+		ps.OpenedAt = openedAt.Int64
+	}
+	if openedBy.Valid {
+		ps.OpenedBy = openedBy.String
+	}
+	return ps, nil
+}
+
+// OpenPairingWindow opens the window for the given duration.
+func (s *Store) OpenPairingWindow(ctx context.Context, d time.Duration, byIP string) (PairingState, error) {
+	until := time.Now().Add(d).Unix()
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE pairing_state SET pairing_open_until = ?, opened_at = ?, opened_by_ip = ? WHERE id = 1`,
+		until, now(), byIP)
+	if err != nil {
+		return PairingState{}, err
+	}
+	return s.PairingState(ctx)
+}
+
+// ClosePairingWindow closes the window immediately.
+func (s *Store) ClosePairingWindow(ctx context.Context) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE pairing_state SET pairing_open_until = 0 WHERE id = 1`)
+	return err
+}
+
+// ---------------------------------------------------------- pairing requests
+
+// PairingRequest is a pending pairing, shown in the panel so the owner can
+// check who is asking before approving.
+type PairingRequest struct {
+	ID          string `json:"id"`
+	PendingKey  string `json:"-"`
+	ClientID    string `json:"client_id"`
+	ClientName  string `json:"client_name"`
+	RedirectURI string `json:"redirect_uri"`
+	ClientIP    string `json:"client_ip"`
+	UserAgent   string `json:"user_agent"`
+	CreatedAt   int64  `json:"created_at"`
+	ExpiresAt   int64  `json:"expires_at"`
+}
+
+// CountPendingPairings counts live pairing requests (used for the quota).
+func (s *Store) CountPendingPairings(ctx context.Context) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM pairing_requests WHERE expires_at > ?`, now()).Scan(&n)
+	return n, err
+}
+
+// InsertPairing stores a pairing request and its pending record in one
+// transaction. pendingKey is SHA256(pairing code).
+func (s *Store) InsertPairing(ctx context.Context, req PairingRequest, paramsJSON string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO oauth_pending (key, client_id, params_json, approved, expires_at)
+		VALUES (?, ?, ?, 0, ?)`,
+		req.PendingKey, req.ClientID, paramsJSON, req.ExpiresAt); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO pairing_requests (id, pending_key, client_id, client_name, redirect_uri, client_ip, user_agent, created_at, expires_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		req.ID, req.PendingKey, req.ClientID, req.ClientName, req.RedirectURI,
+		req.ClientIP, req.UserAgent, req.CreatedAt, req.ExpiresAt); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// ListPairings returns live pairing requests, newest first.
+func (s *Store) ListPairings(ctx context.Context) ([]PairingRequest, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, pending_key, client_id, COALESCE(client_name, ''), redirect_uri,
+		       COALESCE(client_ip, ''), COALESCE(user_agent, ''), created_at, expires_at
+		FROM pairing_requests WHERE expires_at > ? ORDER BY created_at DESC`, now())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []PairingRequest
+	for rows.Next() {
+		var r PairingRequest
+		if err := rows.Scan(&r.ID, &r.PendingKey, &r.ClientID, &r.ClientName, &r.RedirectURI,
+			&r.ClientIP, &r.UserAgent, &r.CreatedAt, &r.ExpiresAt); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// PendingState is the state of a pairing code as seen by the waiting page.
+type PendingState struct {
+	Exists   bool
+	Approved bool
+	Params   string
+	ClientID string
+}
+
+// LookupPending finds a pending record by SHA256(pairing code).
+func (s *Store) LookupPending(ctx context.Context, key string) (PendingState, error) {
+	var st PendingState
+	err := s.db.QueryRowContext(ctx,
+		`SELECT params_json, approved, client_id FROM oauth_pending WHERE key = ? AND expires_at > ?`,
+		key, now()).Scan(&st.Params, &st.Approved, &st.ClientID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return PendingState{}, nil
+	}
+	if err != nil {
+		return PendingState{}, err
+	}
+	st.Exists = true
+	return st, nil
+}
+
+// ApprovePairing marks a pairing approved and shortens its TTL. pendingKey is
+// SHA256(pairing code), so approval is bound to the code the owner read off
+// the waiting page rather than to a row id. It writes no policies row:
+// approval grants a connection identity and nothing else.
+func (s *Store) ApprovePairing(ctx context.Context, pendingKey string, ttl time.Duration) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	until := time.Now().Add(ttl).Unix()
+	res, err := tx.ExecContext(ctx,
+		`UPDATE oauth_pending SET approved = 1, expires_at = ? WHERE key = ? AND expires_at > ?`,
+		until, pendingKey, now())
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE pairing_requests SET expires_at = ? WHERE pending_key = ?`, until, pendingKey); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// RejectPairing deletes a pending pairing and its request row.
+func (s *Store) RejectPairing(ctx context.Context, pendingKey string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM oauth_pending WHERE key = ?`, pendingKey); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM pairing_requests WHERE pending_key = ?`, pendingKey); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// ------------------------------------------------------------------- codes
+
+// ConsumeCode atomically deletes and returns an authorization code record.
+// Returning the row only if the DELETE affected it makes replay impossible.
+func (s *Store) ConsumeCode(ctx context.Context, key string) (clientID, paramsJSON string, err error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return "", "", err
+	}
+	defer tx.Rollback()
+	err = tx.QueryRowContext(ctx,
+		`SELECT client_id, params_json FROM oauth_codes WHERE key = ? AND expires_at > ?`,
+		key, now()).Scan(&clientID, &paramsJSON)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", "", ErrNotFound
+	}
+	if err != nil {
+		return "", "", err
+	}
+	res, err := tx.ExecContext(ctx, `DELETE FROM oauth_codes WHERE key = ?`, key)
+	if err != nil {
+		return "", "", err
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return "", "", ErrNotFound
+	}
+	if err := tx.Commit(); err != nil {
+		return "", "", err
+	}
+	return clientID, paramsJSON, nil
+}
+
+// InsertCode stores an authorization code (hashed).
+func (s *Store) InsertCode(ctx context.Context, key, clientID, paramsJSON string, expiresAt int64) error {
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO oauth_codes (key, client_id, params_json, expires_at) VALUES (?, ?, ?, ?)`,
+		key, clientID, paramsJSON, expiresAt)
+	return err
+}
+
+// ------------------------------------------------------------------ tokens
+
+// Token kinds.
+const (
+	KindAccess  = "access"
+	KindRefresh = "refresh"
+)
+
+// Token is a stored token record. Key is the hash, never the plaintext.
+type Token struct {
+	Kind         string
+	Key          string
+	ClientID     string
+	ConnectionID string
+	Scopes       string
+	Resource     string
+	ExpiresAt    int64
+}
+
+// Token lifetimes. They live here because ListConnections derives link age
+// from them; the OAuth package sets the same values when issuing tokens.
+const (
+	AccessTokenTTL  = 30 * time.Minute
+	RefreshTokenTTL = 90 * 24 * time.Hour
+)
+
+// InsertToken stores a hashed token.
+func (s *Store) InsertToken(ctx context.Context, t Token) error {
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO oauth_tokens (kind, key, client_id, connection_id, scopes, resource, expires_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		t.Kind, t.Key, t.ClientID, t.ConnectionID, t.Scopes, t.Resource, t.ExpiresAt)
+	return err
+}
+
+// LookupToken finds a token by kind and hash.
+func (s *Store) LookupToken(ctx context.Context, kind, key string) (*Token, error) {
+	var t Token
+	err := s.db.QueryRowContext(ctx, `
+		SELECT kind, key, client_id, connection_id, scopes, resource, expires_at
+		FROM oauth_tokens WHERE kind = ? AND key = ?`, kind, key).
+		Scan(&t.Kind, &t.Key, &t.ClientID, &t.ConnectionID, &t.Scopes, &t.Resource, &t.ExpiresAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &t, nil
+}
+
+// ExtendToken pushes out the expiry of an existing token. Refresh tokens are
+// never rotated: the same hash stays valid and only its expiry moves.
+func (s *Store) ExtendToken(ctx context.Context, kind, key string, expiresAt int64) error {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE oauth_tokens SET expires_at = ? WHERE kind = ? AND key = ?`, expiresAt, kind, key)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// Connection is a linked client as shown in the panel.
+type Connection struct {
+	ID         string   `json:"id"`
+	ClientID   string   `json:"client_id"`
+	Scopes     string   `json:"scopes"`
+	ExpiresAt  int64    `json:"expires_at"`
+	FirstSeen  int64    `json:"first_seen"`
+	LastSeen   int64    `json:"last_seen"`
+	Workspaces []string `json:"workspaces"`
+}
+
+// ListConnections returns one row per connection id with a live refresh
+// token. It reports when the link was established (refresh expiry minus its
+// lifetime) and when it was last refreshed.
+func (s *Store) ListConnections(ctx context.Context) ([]Connection, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT connection_id, MAX(client_id), MAX(scopes), MAX(expires_at), MIN(expires_at)
+		FROM oauth_tokens WHERE kind = 'refresh' AND expires_at > ?
+		GROUP BY connection_id ORDER BY connection_id`, now())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Connection
+	for rows.Next() {
+		var c Connection
+		if err := rows.Scan(&c.ID, &c.ClientID, &c.Scopes, &c.ExpiresAt, &c.FirstSeen); err != nil {
+			return nil, err
+		}
+		c.LastSeen = c.ExpiresAt - int64(RefreshTokenTTL.Seconds())
+		c.FirstSeen = c.FirstSeen - int64(RefreshTokenTTL.Seconds())
+		out = append(out, c)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for i := range out {
+		ps, err := s.ListPolicies(ctx, out[i].ID)
+		if err != nil {
+			return nil, err
+		}
+		for _, p := range ps {
+			out[i].Workspaces = append(out[i].Workspaces, p.WorkspaceID)
+		}
+	}
+	return out, nil
+}
+
+// CountConnections returns the number of live connections.
+func (s *Store) CountConnections(ctx context.Context) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(DISTINCT connection_id) FROM oauth_tokens WHERE kind = 'refresh' AND expires_at > ?`,
+		now()).Scan(&n)
+	return n, err
+}
+
+// RevokeConnection deletes every token and grant belonging to a connection.
+func (s *Store) RevokeConnection(ctx context.Context, connectionID string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM oauth_tokens WHERE connection_id = ?`, connectionID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM policies WHERE connection_id = ?`, connectionID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE approvals SET status = 'stale' WHERE connection_id = ? AND status = 'pending'`,
+		connectionID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// RevokeClient removes everything tied to a client id (RFC 7009 style).
+func (s *Store) RevokeClient(ctx context.Context, clientID string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, q := range []string{
+		`DELETE FROM oauth_tokens WHERE client_id = ?`,
+		`DELETE FROM oauth_codes WHERE client_id = ?`,
+		`DELETE FROM oauth_pending WHERE client_id = ?`,
+		`DELETE FROM pairing_requests WHERE client_id = ?`,
+	} {
+		if _, err := tx.ExecContext(ctx, q, clientID); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// ----------------------------------------------------------------- clients
+
+// Client is a dynamically registered OAuth client.
+type Client struct {
+	ID             string
+	SecretHash     string
+	RedirectURIs   string // JSON array
+	MetadataJSON   string
+	CreatedAt      int64
+	ExpiresAt      int64
+	RegisteredName string
+}
+
+// InsertClient stores a DCR registration.
+func (s *Store) InsertClient(ctx context.Context, c Client) error {
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO oauth_clients (client_id, client_secret_hash, redirect_uris, metadata_json, created_at, expires_at)
+		VALUES (?, ?, ?, ?, ?, ?)`,
+		c.ID, nullIfEmpty(c.SecretHash), c.RedirectURIs, c.MetadataJSON, c.CreatedAt, c.ExpiresAt)
+	return err
+}
+
+// GetClient looks up a registered client.
+func (s *Store) GetClient(ctx context.Context, id string) (*Client, error) {
+	var c Client
+	var secret sql.NullString
+	err := s.db.QueryRowContext(ctx, `
+		SELECT client_id, client_secret_hash, redirect_uris, metadata_json, created_at, expires_at
+		FROM oauth_clients WHERE client_id = ? AND expires_at > ?`, id, now()).
+		Scan(&c.ID, &secret, &c.RedirectURIs, &c.MetadataJSON, &c.CreatedAt, &c.ExpiresAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	c.SecretHash = secret.String
+	c.RegisteredName = clientNameFromMetadata(c.MetadataJSON)
+	return &c, nil
+}
+
+// CountClients returns the number of live registrations.
+func (s *Store) CountClients(ctx context.Context) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM oauth_clients WHERE expires_at > ?`, now()).Scan(&n)
+	return n, err
+}
+
+// ------------------------------------------------------------------- audit
+
+// AuditEntry is one tool-call record. It deliberately carries no file
+// contents, command output or prompt text (docs/DATA.md §4).
+type AuditEntry struct {
+	At            int64  `json:"at"`
+	ConnectionID  string `json:"connection_id"`
+	WorkspaceID   string `json:"workspace_id"`
+	Tool          string `json:"tool"`
+	PermissionKey string `json:"permission_key"`
+	Risk          string `json:"risk"`
+	ArgsSummary   string `json:"args_summary"`
+	Outcome       string `json:"outcome"`
+	ApprovalID    string `json:"approval_id"`
+	DurationMS    int64  `json:"duration_ms"`
+	ExitCode      *int   `json:"exit_code"`
+}
+
+// Audit appends one audit record.
+func (s *Store) Audit(ctx context.Context, e AuditEntry) error {
+	if e.At == 0 {
+		e.At = now()
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO audit (at, connection_id, workspace_id, tool, permission_key, risk, args_summary, outcome, approval_id, duration_ms, exit_code)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		e.At, nullIfEmpty(e.ConnectionID), nullIfEmpty(e.WorkspaceID), e.Tool,
+		nullIfEmpty(e.PermissionKey), nullIfEmpty(e.Risk), e.ArgsSummary, e.Outcome,
+		nullIfEmpty(e.ApprovalID), e.DurationMS, e.ExitCode)
+	return err
+}
+
+// ListAudit returns the most recent audit records.
+func (s *Store) ListAudit(ctx context.Context, limit int) ([]AuditEntry, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT at, COALESCE(connection_id, ''), COALESCE(workspace_id, ''), tool,
+		       COALESCE(permission_key, ''), COALESCE(risk, ''), args_summary, outcome,
+		       COALESCE(approval_id, ''), COALESCE(duration_ms, 0), exit_code
+		FROM audit ORDER BY at DESC, id DESC LIMIT ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []AuditEntry
+	for rows.Next() {
+		var e AuditEntry
+		var code sql.NullInt64
+		if err := rows.Scan(&e.At, &e.ConnectionID, &e.WorkspaceID, &e.Tool, &e.PermissionKey,
+			&e.Risk, &e.ArgsSummary, &e.Outcome, &e.ApprovalID, &e.DurationMS, &code); err != nil {
+			return nil, err
+		}
+		if code.Valid {
+			c := int(code.Int64)
+			e.ExitCode = &c
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+// ----------------------------------------------------------------- cleanup
+
+// Cleanup deletes expired rows. Refresh tokens are kept until they actually
+// expire so that a link survives long idle periods.
+func (s *Store) Cleanup(ctx context.Context) error {
+	t := now()
+	for _, q := range []string{
+		`DELETE FROM oauth_pending WHERE expires_at <= ?`,
+		`DELETE FROM oauth_codes WHERE expires_at <= ?`,
+		`DELETE FROM oauth_tokens WHERE kind = 'access' AND expires_at <= ?`,
+		`DELETE FROM oauth_tokens WHERE kind = 'refresh' AND expires_at <= ?`,
+		`DELETE FROM pairing_requests WHERE expires_at <= ?`,
+		`DELETE FROM oauth_clients WHERE expires_at <= ?`,
+		`DELETE FROM approvals WHERE status <> 'pending' AND expires_at <= ?`,
+		`DELETE FROM audit WHERE at < ?`,
+	} {
+		arg := t
+		if strings.Contains(q, "FROM audit") {
+			arg = time.Now().Add(-30 * 24 * time.Hour).Unix()
+		}
+		if _, err := s.db.ExecContext(ctx, q, arg); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func nullIfEmpty(s string) any {
+	if s == "" {
+		return nil
+	}
+	return s
+}
+
+func clientNameFromMetadata(meta string) string {
+	const key = `"client_name":"`
+	i := strings.Index(meta, key)
+	if i < 0 {
+		return ""
+	}
+	rest := meta[i+len(key):]
+	j := strings.IndexByte(rest, '"')
+	if j < 0 {
+		return ""
+	}
+	return rest[:j]
+}

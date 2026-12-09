@@ -9,7 +9,17 @@ Antigravity 额度用完时，在同一个仓库里切到 Gemini 网页端接着
 
 ## 当前状态
 
-**仅规划阶段，尚未写任何代码。** 开工先看 [docs/OPENING.md](docs/OPENING.md)（新会话开场白，可直接粘贴），再从 [docs/NEXT.md](docs/NEXT.md) 开始。
+**M1（链路打通）已实现并验证**：MCP 端点、OAuth 授权服务器（DCR + PKCE + 配对窗口 + 零权限起步）、
+最小面板与自测脚本都已落地。本地与公网（`https://bridge.zzkaho.cloud`）自测全绿，Inspector 握手通过。
+**剩下一步需要你在 Gemini 网页端实连一次**，步骤见 [docs/NEXT.md](docs/NEXT.md) 的「留给用户的一步」。
+
+```powershell
+go build -o cyrene-bridge.exe ./cmd/bridge
+.\cyrene-bridge.exe -origin https://bridge.zzkaho.cloud
+# 面板：http://127.0.0.1:20130/
+# 自测：node scripts/m1-selftest.mjs            # 本地
+#       node scripts/m1-selftest.mjs https://bridge.zzkaho.cloud   # 公网链路
+```
 
 ## 文档
 

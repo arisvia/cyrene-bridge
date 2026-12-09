@@ -280,3 +280,9 @@ Cyrene Bridge 把这个助手接到用户本机的项目目录、源代码、文
 | 策略按工作区存导致新连接自动继承 read 权限 | 策略必须按 `(connection_id, workspace_id)` 存，缺行 = 全部 deny |
 | 未决配对配额被恶意占满，连自己都配不了对 | `/oauth/authorize` 按真实 IP 限速 + 未决上限 16；配对窗口默认关闭 |
 | 配对页泄露服务版本 / 工作区信息 | 等待页只显示配对码，其余一律不显示 |
+| SQLite 列名 `delete` 是保留字 | schema 与所有查询里写 `"delete"`，否则建表直接报语法错误 |
+| `RequireBearerToken` 会把 `GET /mcp` 拦成 401 | 在 bearer 中间件**外层**先过一个只放行 POST 的中间件，非 POST 直接 405（平台探测 GET 流时不能看到 401） |
+| `oauthex.AuthServerMeta` 要求 `jwks_uri` | 本项目用不透明令牌、不签发 JWT，用自定义结构体序列化授权服务器元数据 |
+| Inspector CLI 在非交互环境下无法自己走 OAuth | 先用 `scripts/dev-token.mjs` 走配对流程拿令牌，再用 `--header "Authorization: Bearer …"` 注入 |
+| 配对轮询 `?pair=<码>` 成为无鉴权入口 | 按真实客户端 IP 限速（每分钟 40 次），与 `/oauth/authorize` 的配额分开计数 |
+| `url.Parse` 会放行路径里的反斜杠与控制字符 | 白名单校验前先拒绝 `\`、空格与控制字符，避免服务端与浏览器对回调地址理解不一致 |

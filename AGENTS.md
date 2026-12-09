@@ -2,7 +2,7 @@
 
 本仓库是 **Cyrene Bridge**：把 Gemini 网页端通过 Google 官方自定义 MCP 应用接到本机，让它成为能读写工作区、跑 git 和命令的 Agent。
 
-**当前状态：仅规划，尚未写任何代码。** 从 [docs/NEXT.md](docs/NEXT.md) 开始。
+**当前状态：M1（链路打通）已实现并验证，尚未在 Gemini 网页端实连。** 从 [docs/NEXT.md](docs/NEXT.md) 开始。
 
 ## 必读
 
@@ -84,4 +84,6 @@
   ```
 - 每完成一步更新 [docs/NEXT.md](docs/NEXT.md) 的 M1 验收清单。
 - 遇到与文档不符的平台行为，记进 [docs/PROTOCOL.md](docs/PROTOCOL.md) §7 的坑位清单。
-- 提交前跑 `go vet ./...`、`go test ./...`；前端跑 `pnpm typecheck` 与 `pnpm test`。
+- 提交前跑 `gofmt -l .`、`go vet ./...`、`go test -race ./...`，以及 `node scripts/m1-selftest.mjs`；
+  前端接入后另跑 `pnpm typecheck` 与 `pnpm test`。
+- 改 `/mcp`、OAuth 或策略引擎后必须重跑自测脚本，它是后续版本的回归基线。

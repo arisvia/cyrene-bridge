@@ -55,9 +55,9 @@
 - `zzkaho.cloud` 与 `zzkaho.com` 在同一个 Cloudflare 账号（NS 都是 `everton.ns.cloudflare.com` / `hadlee.ns.cloudflare.com`）。
 - `bridge.zzkaho.cloud` **DNS 记录已建好**（2026-12-09，用 API token 创建），指向本机隧道 `01668874-…`，代理已开启，DoH 验证已生效。
 
-### 1.3.2 接入步骤（DNS 已完成，剩 tunnel ingress）
+### 1.3.2 接入步骤（✅ 全部完成）
 
-**第 1 步：DNS 记录 ✅ 已完成**（无需再操作）
+**第 1 步：DNS 记录 ✅**
 
 | 类型 | 名称 | 目标 | 代理 | 记录 ID |
 |---|---|---|---|---|
@@ -65,56 +65,33 @@
 
 DoH 验证通过：解析到 Cloudflare 边缘 IP `104.21.77.81` / `172.67.205.159`。
 
-> 当前 `curl https://bridge.zzkaho.cloud/` 返回 **404**，因为 ingress 里还没有这条规则（请求落到兜底 `http_status:404`）。做完第 2、3 步后，桥接器未启动时应返回 **502**。
+**第 2 步：ingress 规则 ✅**
 
-**第 2 步：ingress 加一条规则**（`C:\ProgramData\MSI\cloudflared\config.yml`，**需管理员权限**）
-
-在两条现有规则**之后**、兜底 404 **之前**插入：
-
-```yaml
-  - hostname: bridge.zzkaho.cloud
-    service: http://localhost:20130
-```
-
-完整结果：
+`C:\ProgramData\MSI\cloudflared\config.yml` 里已经有这条规则（排在两条 dev 规则**之前**、兜底 404 之前，
+当前实际内容）：
 
 ```yaml
 ingress:
+  - hostname: bridge.zzkaho.cloud
+    service: http://localhost:20130
   - hostname: dev-api.zzkaho.com
     service: http://localhost:8080
   - hostname: dev.zzkaho.com
     service: http://localhost:3000
-  - hostname: bridge.zzkaho.cloud
-    service: http://localhost:20130
   - service: http_status:404
 ```
 
-**第 3 步：重启隧道**（需管理员权限）
+**第 3 步：重启隧道 ✅**（计划任务 `cloudflared-digital-market-dev` 在跑，状态 Running）
 
-```powershell
-Restart-ScheduledTask -TaskName 'cloudflared-digital-market-dev'
-```
+**第 4 步：验证 ✅**（2026-12-09 实测）
 
-会短暂中断 `dev-api.zzkaho.com` 与 `dev.zzkaho.com`（秒级）。改完可用 `cloudflared tunnel ingress validate --config C:\ProgramData\MSI\cloudflared\config.yml` 先校验。
+- DNS（DoH）：`Status: 0`，解析到 Cloudflare 边缘 IP。
+- `curl https://bridge.zzkaho.cloud/`：桥接器未起时返回 **502**（规则已生效，请求到了 localhost:20130）；
+  桥接器以 `-origin https://bridge.zzkaho.cloud` 起来后，`/.well-known/*` 返回 200 JSON，
+  `/api/*` 与面板返回 401，`POST /mcp` 无令牌返回 401 + `WWW-Authenticate`。
 
-**第 4 步：验证**
-
-```bash
-# DNS（用 DoH，别用本机 DNS——sing-box TUN 会返回 fake IP）
-curl -sS -H 'accept: application/dns-json' \
-  'https://cloudflare-dns.com/dns-query?name=bridge.zzkaho.cloud&type=A' | jq
-```
-
-`Status: 0` 且有 Answer 即 DNS 正常（已完成）。
-
-```bash
-# 隧道是否把请求转到了本地
-curl -sS -o /dev/null -w 'http=%{http_code}\n' https://bridge.zzkaho.cloud/
-```
-
-- `404` → ingress 规则没生效（没重启，或规则位置不对）。
-- `502` → 规则生效，桥接器还没起（**这是第 3 步完成后的预期状态**）。
-- `200` / `401` → 桥接器已在跑。
+> 之前文档写的是「ingress 与重启隧道仍待手动完成」，实测已全部到位，无需再操作。
+> 若日后要改这条规则，仍需管理员权限并 `Restart-ScheduledTask`（会短暂影响两个 dev 站点）。
 
 ### 1.3.3 Cloudflare API token ✅ 可用
 
@@ -202,9 +179,8 @@ curl -sS -X DELETE -H "Authorization: Bearer $CF_API_TOKEN" \
 | 8 | 新连接的初始权限 | 零权限。策略按 `(connection_id, workspace_id)` 存，缺行 = 全部 deny。批准配对只给连接身份，工作区权限逐个显式授予。 | ✅ 已定 |
 | 9 | 是否启用 DCR 注册令牌（`-dcr-token`） | 先不启用（Gemini 是否支持带 `initial_access_token` 的 DCR 未核实）。M1 实测后再决定；配对窗口已足够。 | ⬜ M1 后定 |
 
-**决策 1 已定，剩下的是执行 §1.3.2 的三步**（DNS 记录 + ingress 规则 + 重启隧道）。M1 的公网验证依赖它，但 M1 的第 1–8 步（骨架、OAuth、自测脚本、本地 Inspector 验证）**不需要域名**，可以先做。
-
-若想先不动现有隧道，也可以用 Quick Tunnel 临时验证（`cloudflared tunnel --url http://127.0.0.1:20130`），URL 每次重启都变，只适合打通链路。
+**决策 1 已定，§1.3.2 的三步也全部完成**（DNS 记录 + ingress 规则 + 重启隧道），公网链路已验证可用。
+后续改动隧道配置仍由用户决定时机。
 
 ## 3. M1 开工步骤
 
@@ -212,7 +188,7 @@ curl -sS -X DELETE -H "Authorization: Bearer $CF_API_TOKEN" \
 
 ### 步骤
 
-1. **域名接入**：按 §1.3.2 执行（Cloudflare 面板加 CNAME + `config.yml` 加 ingress + 重启隧道）。这一步由用户手动做，**不阻塞**下面第 2–8 步。
+1. **域名接入**：✅ 已完成（见 §1.3.2），无需再操作。
 2. **初始化 Go 模块**
    ```bash
    cd C:\Code\cyrene-bridge
@@ -273,20 +249,46 @@ curl -sS -X DELETE -H "Authorization: Bearer $CF_API_TOKEN" \
 
 ### M1 验收清单
 
-- [ ] well-known 两个 URL 都返回 200 JSON（不落到兜底路由）
-- [ ] `registration_endpoint` 存在且 DCR 可用
-- [ ] **配对窗口关闭时 `/oauth/authorize` 不创建 pending 记录**
-- [ ] **批准配对后不写任何 `policies` 行；未授权工作区调用被拒**
-- [ ] `/oauth/authorize` 限速生效（连续刷返回 429）
-- [ ] 配对等待页只显示配对码，无版本 / 主机 / 工作区信息
-- [ ] 不带 token 的 `/mcp` 返回 401 + `WWW-Authenticate`
-- [ ] 错误 Host 头被拒
-- [ ] 协议版本协商在 `2025-11-25`（Inspector 的 Event Log 可见）
-- [ ] `GET /mcp` 返回 405
-- [ ] refresh 后 refresh token 不变
-- [ ] 令牌与配对码在库里只有哈希
-- [ ] Gemini 网页端能列工具并在显式授权后成功调用一次
-- [ ] 自测脚本全绿（作为后续版本的回归基线）
+本地（`http://127.0.0.1:20130`）与公网（`https://bridge.zzkaho.cloud`，走真实 cloudflared 链路）都跑过
+`scripts/m1-selftest.mjs`，分别 81 / 84 项全绿；Inspector 2.18.0 三个方法全部通过。
+
+- [x] well-known 两个 URL 都返回 200 JSON（不落到兜底路由）
+- [x] `registration_endpoint` 存在且 DCR 可用
+- [x] **配对窗口关闭时 `/oauth/authorize` 不创建 pending 记录**
+- [x] **批准配对后不写任何 `policies` 行；未授权工作区调用被拒**
+- [x] `/oauth/authorize` 限速生效（连续刷返回 429）
+- [x] 配对等待页只显示配对码，无版本 / 主机 / 工作区信息
+- [x] 不带 token 的 `/mcp` 返回 401 + `WWW-Authenticate`
+- [x] 错误 Host 头被拒（421）
+- [x] 协议版本协商在 `2025-11-25`（Inspector 与自测均可见）
+- [x] `GET /mcp` 返回 405
+- [x] refresh 后 refresh token 不变
+- [x] 令牌与配对码在库里只有哈希（自测第 11b 节直接读库断言）
+- [x] 自测脚本全绿（作为后续版本的回归基线）
+- [ ] Gemini 网页端能列工具并在显式授权后成功调用一次（**待用户实操**，见下）
+
+### 留给用户的一步：Gemini 网页端实连
+
+服务端已就绪，剩下只能在 Gemini 网页端里做：
+
+1. 桥接器以生产配置常驻：
+   ```powershell
+   cd C:\Code\cyrene-bridge
+   go build -o cyrene-bridge.exe ./cmd/bridge
+   .\cyrene-bridge.exe -origin https://bridge.zzkaho.cloud
+   ```
+2. 打开 <http://127.0.0.1:20130/> 面板，点「允许新连接配对」。
+3. Gemini → 设置 → Gemini Apps Developer Mode → 选择应用 → **+ 新建** → 填 `https://bridge.zzkaho.cloud/mcp`，
+   「其他设置」里的 Client ID / Secret **留空**。
+4. 浏览器出现等待页并显示配对码 → 把配对码粘到面板里批准。
+5. 先在 Gemini 里试一次调用，应被明确拒绝（零权限起步）；在面板把该连接对某个工作区的 `read` 改为 `allow`，
+   再发一条 `@应用名 看下工作区状态`，Event Log 里 `tools/call` 应返回 200。
+
+### M1 之后的待办
+
+- 面板目前是内嵌单文件 HTML（`internal/panel/html.go`），M2 起按 DATA.md §1 换成 SolidJS + Vite + `embed.FS`。
+- `-password` / 面板登录会话（Argon2id + HMAC cookie）留到放开远程面板时再做；M1 面板严格 loopback-only。
+- 决策 9（`-dcr-token`）仍未定：M1 实测不需要它也能走通 DCR，保持关闭。
 
 ## 4. 给新会话的提示
 

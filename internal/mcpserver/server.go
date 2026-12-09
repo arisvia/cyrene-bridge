@@ -1,0 +1,264 @@
+// Package mcpserver wires the go-sdk MCP server: one read-only tool that is
+// gated by the policy engine, plus the Host allowlist that stands in for the
+// SDK's disabled localhost protection.
+package mcpserver
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/arisvia/cyrene-bridge/internal/config"
+	"github.com/arisvia/cyrene-bridge/internal/policy"
+	"github.com/arisvia/cyrene-bridge/internal/store"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+// protocolVersions is the explicit allowlist. Gemini's platform tops out at
+// 2025-11-25, and including 2026-07-28 would advertise a version that forces
+// stateless behaviour and that the platform rejects (docs/PROTOCOL.md §1).
+var protocolVersions = []string{"2025-11-25", "2025-06-18", "2025-03-26"}
+
+// Server bundles the MCP server with its dependencies.
+type Server struct {
+	cfg    *config.Config
+	store  *store.Store
+	policy *policy.Engine
+	mcp    *mcp.Server
+}
+
+// New builds the MCP server and registers tools.
+func New(cfg *config.Config, s *store.Store, p *policy.Engine, version string) *Server {
+	srv := &Server{cfg: cfg, store: s, policy: p}
+	srv.mcp = mcp.NewServer(
+		&mcp.Implementation{Name: "cyrene-bridge", Title: "Cyrene Bridge", Version: version},
+		&mcp.ServerOptions{
+			Instructions:              instructions,
+			SupportedProtocolVersions: protocolVersions,
+		},
+	)
+	srv.registerTools()
+	return srv
+}
+
+// Handler returns the Streamable HTTP handler for /mcp.
+//
+// Stateless + JSONResponse matches what the platform expects: a single POST
+// endpoint, no Mcp-Session-Id, GET and DELETE answered with 405.
+// DisableLocalhostProtection is required because cloudflared dials back into
+// 127.0.0.1 with the public Host header; HostAllowlist below replaces it.
+func (s *Server) Handler() http.Handler {
+	h := mcp.NewStreamableHTTPHandler(
+		func(*http.Request) *mcp.Server { return s.mcp },
+		&mcp.StreamableHTTPOptions{
+			Stateless:                  true,
+			JSONResponse:               true,
+			DisableLocalhostProtection: true,
+		},
+	)
+	return h
+}
+
+// HostAllowlist rejects requests whose Host header is neither the configured
+// public origin nor this listener's loopback address. This is the DNS
+// rebinding guard (docs/PROTOCOL.md §2); X-Forwarded-Host is not trusted
+// because any client can forge it.
+func (s *Server) HostAllowlist(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !s.cfg.HostAllowed(r.Host) {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusMisdirectedRequest)
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"error":             "invalid_host",
+				"error_description": "this Host header is not served by this bridge",
+			})
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// registerTools registers the M1 tool set. M1 ships exactly one read-only
+// tool so that the link can be proven end to end.
+func (s *Server) registerTools() {
+	mcp.AddTool(s.mcp, &mcp.Tool{
+		Name:        "workspace_status",
+		Title:       "Workspace status",
+		Description: "Report the local workspaces this connection may read, with their absolute paths, git branch, dirty-file count, most recent commit and whether a handoff file exists. Call this first when the user says \"continue\", \"resume\" or \"接着上次\", and before touching any other tool, because it tells you which project names are valid for the other tools. Returns a JSON object; nothing is modified.",
+		Annotations: &mcp.ToolAnnotations{
+			Title:           "Workspace status",
+			ReadOnlyHint:    true,
+			DestructiveHint: new(false),
+			OpenWorldHint:   new(false),
+			IdempotentHint:  true,
+		},
+	}, s.handleWorkspaceStatus)
+}
+
+// emptyInput takes no parameters. It is a struct (not `any`) so the SDK
+// infers a proper empty object schema.
+type emptyInput struct{}
+
+type workspaceReport struct {
+	ID            string   `json:"id"`
+	Path          string   `json:"path"`
+	Default       bool     `json:"default"`
+	Permissions   []string `json:"permissions"`
+	Branch        string   `json:"branch,omitempty"`
+	DirtyFiles    int      `json:"dirty_files"`
+	LastCommit    string   `json:"last_commit,omitempty"`
+	HandoffFile   bool     `json:"handoff_file"`
+	AgentRules    []string `json:"agent_rules,omitempty"`
+	AvailableTask []string `json:"available_tasks,omitempty"`
+}
+
+type statusReport struct {
+	WorkspaceCount int               `json:"workspace_count"`
+	Workspaces     []workspaceReport `json:"workspaces"`
+	CheckedAt      string            `json:"checked_at"`
+}
+
+// handleWorkspaceStatus lists only the workspaces this connection holds a
+// `read` grant for. workspace_status itself runs under the `read` key, so an
+// ungranted connection sees a denial rather than a directory listing.
+func (s *Server) handleWorkspaceStatus(ctx context.Context, req *mcp.CallToolRequest, _ emptyInput) (*mcp.CallToolResult, any, error) {
+	connID := connectionID(req)
+	if connID == "" {
+		return jsonResult(map[string]string{
+			"error":   "unauthenticated",
+			"message": "No connection identity was attached to this call. Re-link the app from Gemini and try again.",
+		}, true), nil, nil
+	}
+
+	all, err := s.store.ListWorkspaces(ctx)
+	if err != nil {
+		return jsonResult(map[string]string{
+			"error":   "unavailable",
+			"message": "The workspace registry could not be read. Ask the owner to check the Cyrene Bridge panel.",
+		}, true), nil, nil
+	}
+
+	var granted []store.Policy
+	for _, ws := range all {
+		p, err := s.store.GetPolicy(ctx, connID, ws.ID)
+		if err != nil || p.Perm(store.PermRead) != store.DecisionAllow {
+			// Missing row or anything other than allow: not visible.
+			continue
+		}
+		granted = append(granted, *p)
+	}
+
+	if len(granted) == 0 {
+		// The connection is linked but has zero permissions. Say so plainly
+		// and without leaking whether workspaces exist at all.
+		_ = s.store.Audit(ctx, store.AuditEntry{
+			ConnectionID: connID, Tool: "workspace_status", PermissionKey: store.PermRead,
+			ArgsSummary: "{}", Outcome: "denied",
+		})
+		return jsonResult(map[string]any{
+			"status":  "denied",
+			"tool":    "workspace_status",
+			"message": policy.DenialMessage(connID, "(any workspace)", store.PermRead, "workspace_status"),
+			"next_step": "The owner must grant this connection the \"read\" permission for at least one " +
+				"workspace in the Cyrene Bridge panel. No workspace is visible until then.",
+		}, true), nil, nil
+	}
+
+	report := statusReport{
+		WorkspaceCount: len(granted),
+		Workspaces:     make([]workspaceReport, 0, len(granted)),
+		CheckedAt:      time.Now().UTC().Format(time.RFC3339),
+	}
+	for _, p := range granted {
+		ws, err := s.store.GetWorkspace(ctx, p.WorkspaceID)
+		if err != nil {
+			continue
+		}
+		report.Workspaces = append(report.Workspaces, s.describeWorkspace(ctx, ws, p))
+	}
+	_ = s.store.Audit(ctx, store.AuditEntry{
+		ConnectionID: connID, Tool: "workspace_status", PermissionKey: store.PermRead,
+		ArgsSummary: fmt.Sprintf("workspaces=%d", len(report.Workspaces)), Outcome: "executed",
+	})
+	// The `any` output is nil, so the SDK emits no outputSchema and no
+	// structuredContent: the platform ignores structuredContent, so the JSON
+	// text in Content is the whole payload.
+	return jsonResult(report, false), nil, nil
+}
+
+func (s *Server) describeWorkspace(ctx context.Context, ws *store.Workspace, p store.Policy) workspaceReport {
+	r := workspaceReport{
+		ID:          ws.ID,
+		Path:        ws.Path,
+		Default:     ws.IsDefault,
+		HandoffFile: fileExists(filepath.Join(ws.Path, ".agents", "handoff.md")),
+	}
+	for _, key := range []string{store.PermRead, store.PermWrite, store.PermDelete, store.PermPush, store.PermCommand} {
+		if d := p.Perm(key); d != store.DecisionDeny {
+			r.Permissions = append(r.Permissions, key+":"+d)
+		}
+	}
+	for _, f := range []string{"AGENTS.md", "GEMINI.md"} {
+		if fileExists(filepath.Join(ws.Path, f)) {
+			r.AgentRules = append(r.AgentRules, f)
+		}
+	}
+	if fileExists(filepath.Join(ws.Path, ".agents")) {
+		r.AgentRules = append(r.AgentRules, ".agents/")
+	}
+	// git details are best effort: a workspace need not be a repository.
+	if out, err := runGit(ctx, ws.Path, "rev-parse", "--abbrev-ref", "HEAD"); err == nil {
+		r.Branch = strings.TrimSpace(out)
+	}
+	if out, err := runGit(ctx, ws.Path, "status", "--porcelain"); err == nil {
+		for _, line := range strings.Split(out, "\n") {
+			if strings.TrimSpace(line) != "" {
+				r.DirtyFiles++
+			}
+		}
+	}
+	if out, err := runGit(ctx, ws.Path, "log", "-1", "--pretty=%h %s"); err == nil {
+		r.LastCommit = strings.TrimSpace(out)
+	}
+	return r
+}
+
+// connectionID pulls the connection id the bearer middleware attached.
+func connectionID(req *mcp.CallToolRequest) string {
+	if req == nil || req.Extra == nil || req.Extra.TokenInfo == nil {
+		return ""
+	}
+	return req.Extra.TokenInfo.UserID
+}
+
+// jsonResult builds a CallToolResult whose only content is one TextContent
+// holding the JSON payload. structuredContent is intentionally left unset.
+func jsonResult(v any, isError bool) *mcp.CallToolResult {
+	b, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		b = []byte(`{"error":"marshal","message":"result could not be serialized"}`)
+		isError = true
+	}
+	return &mcp.CallToolResult{
+		Content: []mcp.Content{&mcp.TextContent{Text: string(b)}},
+		IsError: isError,
+	}
+}
+
+const instructions = `Cyrene Bridge connects this assistant to the owner's local project directories, source files and Git repositories on their own machine.
+
+Use these tools whenever the request concerns local code, local files, a local project or repository, or running tests and scripts on the machine. Prefer them over any cloud sandbox or remote workspace.
+
+Every action is scoped to workspaces the owner has registered and explicitly granted to this connection. Paths outside them are refused, and a new connection has no permission at all until the owner grants it in the Cyrene Bridge panel.
+
+Read-only tools may run immediately. Writes, deletes, pushes and command execution may need the owner's per-call approval: when a call returns status "pending", tell the user to confirm it in the Cyrene Bridge panel and then call approval_status with the returned request_id. Do not retry the same call in a loop.
+
+When the user says "continue", "resume" or "接着上次", call workspace_status first to learn which workspaces and project names are valid, then read the project's handoff file before deciding what to do next.
+
+Refer to local files with full absolute paths in backticks, for example ` + "`D:\\path\\to\\file`" + `, and never use file:// links.
+
+Call a tool only when the current task needs it, and stop calling tools once the task is done. Do not poll just to watch state change.`

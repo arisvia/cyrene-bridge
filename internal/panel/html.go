@@ -1,0 +1,213 @@
+package panel
+
+// panelHTML is the M1 control panel: a single self-contained page with no
+// external resources. It talks to /api/* on the same origin.
+const panelHTML = `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Cyrene Bridge</title>
+<style>
+:root{color-scheme:light dark;--bg:#fafafa;--fg:#18181b;--muted:#71717a;--line:#e4e4e7;--card:#fff;--accent:#18181b;--ok:#15803d;--warn:#b45309;--bad:#b91c1c}
+@media (prefers-color-scheme:dark){:root{--bg:#09090b;--fg:#fafafa;--muted:#a1a1aa;--line:#27272a;--card:#18181b;--accent:#fafafa;--ok:#4ade80;--warn:#fbbf24;--bad:#f87171}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.6 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:60rem;margin:0 auto;padding:2rem 1.25rem 4rem}
+h1{font-size:1.3rem;margin:0}
+h2{font-size:1rem;margin:0 0 .75rem}
+header{display:flex;align-items:baseline;gap:.75rem;margin-bottom:1.5rem}
+header .origin{color:var(--muted);font-size:.85rem}
+section{background:var(--card);border:1px solid var(--line);border-radius:.6rem;padding:1rem 1.1rem;margin-bottom:1rem}
+button{font:inherit;padding:.4rem .8rem;border:1px solid var(--line);border-radius:.4rem;background:var(--card);color:var(--fg);cursor:pointer}
+button:hover{border-color:var(--muted)}
+button.primary{background:var(--accent);color:var(--bg);border-color:var(--accent)}
+button.danger{color:var(--bad)}
+input,select{font:inherit;padding:.4rem .6rem;border:1px solid var(--line);border-radius:.4rem;background:var(--bg);color:var(--fg);min-width:0}
+.row{display:flex;gap:.5rem;flex-wrap:wrap;align-items:center}
+.muted{color:var(--muted)}
+.pill{display:inline-block;padding:.1rem .5rem;border-radius:999px;border:1px solid var(--line);font-size:.8rem}
+.pill.ok{color:var(--ok);border-color:currentColor}
+.pill.bad{color:var(--bad);border-color:currentColor}
+.pill.warn{color:var(--warn);border-color:currentColor}
+table{width:100%;border-collapse:collapse;font-size:.9rem}
+th,td{text-align:left;padding:.4rem .5rem;border-bottom:1px solid var(--line);vertical-align:top}
+th{color:var(--muted);font-weight:500}
+code{font-family:ui-monospace,Consolas,monospace;font-size:.85rem;word-break:break-all}
+.empty{color:var(--muted);padding:.5rem 0}
+#toast{position:fixed;right:1rem;bottom:1rem;background:var(--accent);color:var(--bg);padding:.5rem .9rem;border-radius:.4rem;opacity:0;transition:opacity .2s;pointer-events:none}
+#toast.show{opacity:1}
+</style>
+</head>
+<body>
+<main>
+<header><h1>Cyrene Bridge</h1><span class="origin" id="origin"></span></header>
+
+<section>
+<h2>配对窗口</h2>
+<div class="row">
+<span id="pairingState" class="pill">…</span>
+<button class="primary" id="btnOpen">允许新连接配对</button>
+<button id="btnClose">立即关闭</button>
+<span class="muted" id="pairingHint"></span>
+</div>
+<p class="muted">窗口默认关闭。关闭时 <code>/oauth/authorize</code> 不创建任何记录。批准配对只授予连接身份，不授予任何工作区权限。</p>
+</section>
+
+<section>
+<h2>待配对</h2>
+<div id="pairings"></div>
+<div class="row" style="margin-top:.75rem">
+<input id="approveCode" placeholder="输入等待页上的配对码" size="52" autocomplete="off" spellcheck="false">
+<button class="primary" id="btnApprove">批准</button>
+</div>
+</section>
+
+<section>
+<h2>工作区</h2>
+<div id="workspaces"></div>
+<div class="row" style="margin-top:.75rem">
+<input id="wsId" placeholder="短名，如 my-project" size="18" autocomplete="off">
+<input id="wsPath" placeholder="绝对路径" size="40" autocomplete="off">
+<label><input type="checkbox" id="wsDefault"> 默认</label>
+<button id="btnAddWs">登记</button>
+</div>
+</section>
+
+<section>
+<h2>连接与授权</h2>
+<div id="connections"></div>
+</section>
+
+<section>
+<h2>活动日志</h2>
+<div id="audit"></div>
+</section>
+</main>
+<div id="toast"></div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let status = null;
+
+function toast(msg){ const t = $('toast'); t.textContent = msg; t.classList.add('show'); setTimeout(() => t.classList.remove('show'), 2200); }
+
+async function api(path, body){
+  const res = await fetch(path, body === undefined ? {} : {
+    method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) { toast(data.message || data.error || ('HTTP ' + res.status)); throw new Error(data.error || res.status); }
+  return data;
+}
+
+function esc(s){ return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+function fmtTime(unix){ return unix ? new Date(unix * 1000).toLocaleString() : '—'; }
+
+function render(){
+  if (!status) return;
+  $('origin').textContent = status.origin || '';
+  const open = status.pairing.open;
+  const st = $('pairingState');
+  st.textContent = open ? '开启中' : '已关闭';
+  st.className = 'pill ' + (open ? 'ok' : 'bad');
+  $('pairingHint').textContent = open ? '到期：' + fmtTime(status.pairing.open_until) : '不接受新连接';
+  $('btnOpen').disabled = open;
+  $('btnClose').disabled = !open;
+
+  const ps = status.pairings || [];
+  $('pairings').innerHTML = ps.length ? '<table><tr><th>客户端</th><th>来源 IP</th><th>回调地址</th><th>发起时间</th><th></th></tr>' +
+    ps.map(p => '<tr><td>' + esc(p.client_name || '（未提供名称）') + '</td><td><code>' + esc(p.client_ip || '—') +
+      '</code></td><td><code>' + esc(p.redirect_uri) + '</code></td><td>' + fmtTime(p.created_at) +
+      '</td><td><button class="danger" data-reject="' + esc(p.id) + '">拒绝</button></td></tr>').join('') +
+    '</table>' : '<div class="empty">没有待配对的请求。</div>';
+
+  const ws = status.workspaces || [];
+  $('workspaces').innerHTML = ws.length ? '<table><tr><th>短名</th><th>路径</th><th>默认</th></tr>' +
+    ws.map(w => '<tr><td><code>' + esc(w.id) + '</code></td><td><code>' + esc(w.path) + '</code></td><td>' +
+      (w.is_default ? '是' : '') + '</td></tr>').join('') + '</table>'
+    : '<div class="empty">还没有登记工作区。</div>';
+
+  const cs = status.connections || [];
+  if (!cs.length) { $('connections').innerHTML = '<div class="empty">还没有连接。</div>'; }
+  else {
+    $('connections').innerHTML = cs.map(c => {
+      const pol = (status.policies && status.policies[c.id]) || [];
+      const rows = ws.map(w => {
+        const p = pol.find(x => x.workspace_id === w.id);
+        const val = p ? p.read : 'deny';
+        return '<tr><td><code>' + esc(w.id) + '</code></td><td>' +
+          '<select data-conn="' + esc(c.id) + '" data-ws="' + esc(w.id) + '">' +
+          ['deny','allow'].map(d => '<option value="' + d + '"' + (val === d ? ' selected' : '') + '>' + d + '</option>').join('') +
+          '</select></td><td>' + (p ? 'rev ' + p.revision + ' · ' + fmtTime(p.granted_at) : '<span class="muted">未授权</span>') + '</td></tr>';
+      }).join('');
+      return '<div style="margin-bottom:1rem"><div class="row" style="margin-bottom:.4rem"><code>' + esc(c.id) +
+        '</code><span class="pill">read 权限</span><button class="danger" data-revoke-conn="' + esc(c.id) + '">断开连接</button></div>' +
+        '<table><tr><th>工作区</th><th>read</th><th>授权信息</th></tr>' + (rows || '<tr><td colspan="3" class="empty">先登记工作区</td></tr>') + '</table></div>';
+    }).join('');
+  }
+}
+
+async function refresh(){
+  try { status = await api('/api/status'); render(); }
+  catch (e) { /* the toast already reported it */ }
+}
+
+async function refreshAudit(){
+  try {
+    const d = await api('/api/audit');
+    const es = d.entries || [];
+    $('audit').innerHTML = es.length ? '<table><tr><th>时间</th><th>连接</th><th>工具</th><th>权限</th><th>结果</th><th>摘要</th></tr>' +
+      es.map(e => '<tr><td>' + fmtTime(e.at) + '</td><td><code>' + esc((e.connection_id||'').slice(0,12)) + '</code></td><td>' +
+        esc(e.tool) + '</td><td>' + esc(e.permission_key||'') + '</td><td>' + esc(e.outcome) + '</td><td><code>' +
+        esc(e.args_summary) + '</code></td></tr>').join('') + '</table>'
+      : '<div class="empty">还没有调用记录。</div>';
+  } catch (e) {}
+}
+
+$('btnOpen').onclick = async () => { await api('/api/pairing/open', {}); await refresh(); };
+$('btnClose').onclick = async () => { await api('/api/pairing/close', {}); await refresh(); };
+$('btnApprove').onclick = async () => {
+  const code = $('approveCode').value.trim();
+  if (!code) { toast('请先输入配对码'); return; }
+  await api('/api/pairing/approve', {code});
+  $('approveCode').value = '';
+  toast('已批准连接身份（未授予任何工作区权限）');
+  await refresh();
+};
+$('btnAddWs').onclick = async () => {
+  await api('/api/workspaces', {id: $('wsId').value, path: $('wsPath').value, is_default: $('wsDefault').checked});
+  $('wsId').value = ''; $('wsPath').value = ''; $('wsDefault').checked = false;
+  await refresh();
+};
+document.addEventListener('click', async (ev) => {
+  const t = ev.target;
+  if (t.dataset && t.dataset.reject) { await api('/api/pairing/reject', {id: t.dataset.reject}); await refresh(); }
+  if (t.dataset && t.dataset.revokeConn) {
+    await api('/api/connections/revoke', {connection_id: t.dataset.revokeConn});
+    await refresh();
+  }
+});
+document.addEventListener('change', async (ev) => {
+  const t = ev.target;
+  if (t.dataset && t.dataset.conn) {
+    const permission = 'read';
+    if (t.value === 'deny') {
+      await api('/api/policies/revoke', {connection_id: t.dataset.conn, workspace_id: t.dataset.ws});
+    } else {
+      await api('/api/policies/grant', {connection_id: t.dataset.conn, workspace_id: t.dataset.ws, permission, decision: t.value});
+    }
+    await refresh();
+  }
+});
+
+const es = new EventSource('/api/events');
+for (const name of ['pairing','pairing_approved','pairing_rejected','policy','policy_revoked','workspace','connection_revoked']) {
+  es.addEventListener(name, () => { refresh(); refreshAudit(); });
+}
+setInterval(refresh, 5000);
+refresh(); refreshAudit();
+</script>
+</body>
+</html>
+`

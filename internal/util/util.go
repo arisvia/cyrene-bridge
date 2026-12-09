@@ -1,0 +1,112 @@
+// Package util holds the small shared helpers: randomness, hashing, JSON
+// responses and real-client-IP resolution.
+package util
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"net"
+	"net/http"
+	"strings"
+)
+
+// RandomHex returns n random bytes as lowercase hex.
+func RandomHex(n int) (string, error) {
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
+}
+
+// RandomToken returns n random bytes as unpadded base64url.
+func RandomToken(n int) (string, error) {
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(b), nil
+}
+
+// SHA256Hex is the only way secrets reach the database: access tokens,
+// refresh tokens, authorization codes and pairing codes are all stored as
+// SHA-256 hashes (docs/SECURITY.md §7).
+func SHA256Hex(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
+
+// ConstantTimeEqual compares two strings without leaking their contents
+// through timing.
+func ConstantTimeEqual(a, b string) bool {
+	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
+}
+
+// WriteJSON writes v as a JSON response with no-store caching.
+func WriteJSON(w http.ResponseWriter, status int, v any) {
+	h := w.Header()
+	h.Set("Content-Type", "application/json; charset=utf-8")
+	h.Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(v)
+}
+
+// WriteOAuthError writes an RFC 6749 style error body.
+func WriteOAuthError(w http.ResponseWriter, status int, code, description string) {
+	WriteJSON(w, status, map[string]string{
+		"error":             code,
+		"error_description": description,
+	})
+}
+
+// NoStoreHeaders applies the headers every browser-facing page needs so that
+// pairing pages never end up in a cache or a referrer chain.
+func NoStoreHeaders(w http.ResponseWriter) {
+	h := w.Header()
+	h.Set("Cache-Control", "no-store, max-age=0")
+	h.Set("Pragma", "no-cache")
+	h.Set("Referrer-Policy", "no-referrer")
+	h.Set("X-Content-Type-Options", "nosniff")
+}
+
+// ClientIP returns the real client IP and whether the request came through a
+// trusted proxy.
+//
+// Behind cloudflared the socket peer is always 127.0.0.1, so RemoteAddr alone
+// cannot tell "my own browser" from "the internet". cloudflared overwrites
+// CF-Connecting-IP / X-Forwarded-For, so their mere presence means the
+// request arrived through the tunnel (docs/SECURITY.md §2.1).
+func ClientIP(r *http.Request) (ip string, viaProxy bool) {
+	if v := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); v != "" {
+		return v, true
+	}
+	if v := r.Header.Get("X-Forwarded-For"); v != "" {
+		if i := strings.IndexByte(v, ','); i >= 0 {
+			v = v[:i]
+		}
+		return strings.TrimSpace(v), true
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	return host, false
+}
+
+// IsLocalRequest reports whether the request really originated on this
+// machine. Anything that carries proxy headers is treated as public, even
+// though it arrives over loopback.
+func IsLocalRequest(r *http.Request) bool {
+	ip, viaProxy := ClientIP(r)
+	if viaProxy {
+		return false
+	}
+	parsed := net.ParseIP(ip)
+	return parsed != nil && parsed.IsLoopback()
+}

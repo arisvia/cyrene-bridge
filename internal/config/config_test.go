@@ -1,0 +1,85 @@
+package config
+
+import "testing"
+
+func TestHostAllowed(t *testing.T) {
+	c := &Config{Port: 20130, OriginHost: "bridge.zzkaho.cloud"}
+	cases := []struct {
+		host string
+		want bool
+	}{
+		{"bridge.zzkaho.cloud", true},
+		{"BRIDGE.ZZKAHO.CLOUD", true},
+		{"127.0.0.1:20130", true},
+		{"localhost:20130", true},
+		{"[::1]:20130", true},
+		// A DNS name pointed at loopback must not pass on another port.
+		{"127.0.0.1:8080", false},
+		{"localhost:3000", false},
+		{"evil.example.com", false},
+		{"bridge.zzkaho.cloud.evil.example", false},
+		{"", false},
+	}
+	for _, tc := range cases {
+		if got := c.HostAllowed(tc.host); got != tc.want {
+			t.Errorf("HostAllowed(%q) = %v, want %v", tc.host, got, tc.want)
+		}
+	}
+}
+
+func TestValidateDerivesOAuthURLs(t *testing.T) {
+	c := &Config{
+		Host: "127.0.0.1", Port: 20130, Origin: "https://bridge.zzkaho.cloud/",
+		DataDir: t.TempDir(), PairingWindow: 600_000_000_000,
+	}
+	if err := c.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	if c.Issuer != "https://bridge.zzkaho.cloud" {
+		t.Errorf("Issuer = %q", c.Issuer)
+	}
+	if c.Resource != "https://bridge.zzkaho.cloud/mcp" {
+		t.Errorf("Resource = %q", c.Resource)
+	}
+	if c.OriginHost != "bridge.zzkaho.cloud" {
+		t.Errorf("OriginHost = %q", c.OriginHost)
+	}
+	if c.LocalOnly {
+		t.Error("LocalOnly should be false when -origin is given")
+	}
+}
+
+func TestValidateRejectsInsecurePublicOrigin(t *testing.T) {
+	c := &Config{
+		Host: "127.0.0.1", Port: 20130, Origin: "http://bridge.zzkaho.cloud",
+		DataDir: t.TempDir(), PairingWindow: 600_000_000_000,
+	}
+	if err := c.Validate(); err == nil {
+		t.Fatal("expected an error for a plain-http public origin")
+	}
+}
+
+func TestValidateLocalOnly(t *testing.T) {
+	c := &Config{
+		Host: "127.0.0.1", Port: 20130, DataDir: t.TempDir(), PairingWindow: 600_000_000_000,
+	}
+	if err := c.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	if !c.LocalOnly {
+		t.Error("LocalOnly should be true without -origin")
+	}
+	if c.Resource != "http://127.0.0.1:20130/mcp" {
+		t.Errorf("Resource = %q", c.Resource)
+	}
+}
+
+func TestValidateRejectsPathInOrigin(t *testing.T) {
+	c := &Config{
+		Host: "127.0.0.1", Port: 20130, Origin: "https://bridge.zzkaho.cloud/mcp",
+		DataDir: t.TempDir(), PairingWindow: 600_000_000_000,
+	}
+	if err := c.Validate(); err == nil {
+		t.Fatal("expected an error for an origin with a path")
+	}
+}

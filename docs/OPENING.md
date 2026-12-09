@@ -24,9 +24,8 @@ SolidJS 面板（embed.FS 内嵌）。目前只有规划文档，没有代码。
 本次要做 M1：打通链路。目标只有一个——Gemini 网页端能连上 https://bridge.zzkaho.cloud/mcp，
 跑通 initialize → tools/list → tools/call（一个只读工具 workspace_status）。
 
-域名接入的进度：DNS 记录已用 Cloudflare API token 建好并验证生效（NEXT.md §1.3.2 第 1 步已完成）。
-剩下的 config.yml ingress 规则 + 重启隧道需要管理员权限，由我手动做。这不阻塞你——
-M1 的第 2–8 步（骨架、OAuth、自测脚本、本地 Inspector 验证）都不需要公网域名，可以先做完。
+域名接入已全部完成：DNS 记录、config.yml 的 ingress 规则、隧道重启都已到位，
+公网 `https://bridge.zzkaho.cloud` 链路实测可用（NEXT.md §1.3.2）。
 
 几个已经核实过、不要再重新调研的事实：
 - Gemini 网页端入口已确认存在：设置 → Gemini Apps Developer Mode → 选择应用 → + 新建。
@@ -87,4 +86,4 @@ M1 的第 2–8 步（骨架、OAuth、自测脚本、本地 Inspector 验证）
   `bridge.zzkaho.cloud` 的 CNAME 记录（ID `325fe1dce4233e218f5c7ce9e0a77732`），
   DoH 验证已生效。
 - 发现本机 DNS 被 sing-box TUN 接管（fake IP），域名排查必须用 DoH。
-- **仍待用户手动完成**：`config.yml` 加 ingress 规则 + 重启隧道（需管理员权限）。
+- 隧道 ingress 规则与重启均已生效，公网链路实测可用。

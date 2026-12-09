@@ -20,6 +20,9 @@ webui/dist/
 .env
 .env.*
 
+# Local scratch: test binaries, throwaway state dirs, dev tokens
+.tmp/
+
 # OS
 Thumbs.db
 Desktop.ini
