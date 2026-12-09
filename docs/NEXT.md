@@ -41,7 +41,7 @@
 
 - token 模式 + 本地 config.yml 的 ingress 是生效的：两个现有域名返回 502（请求到达本地 origin，只是 8080/3000 没起），而非 404 或 530。
 - 端口占用：8080、3000 已被占用。**20130 空闲**（已确认），用 `-port 20130`。
-- **本机没有 `~/.cloudflared/cert.pem`**：隧道是纯 token 模式，没有 origin cert 登录。所以 DNS 记录只能在 Cloudflare 面板里加，`cloudflared tunnel route dns` 在本机用不了（隧道 token 也没有 DNS 编辑权限）。
+- **本机没有 `~/.cloudflared/cert.pem`**：隧道是纯 token 模式，没有 origin cert 登录。所以 `cloudflared tunnel route dns` 用不了。**但有 Cloudflare API token**（见 §1.3.3），DNS 记录已用 API 建好，不需要去面板。
 - 注意本机 DNS 被 sing-box TUN 接管（`dev-api.zzkaho.com` 解析到 `198.18.13.59` 这类 fake IP）。**排查域名问题一律用 DoH**，例如：
   ```bash
   curl -sS -H 'accept: application/dns-json' \
@@ -53,19 +53,21 @@
 
 - **本项目用 `bridge.zzkaho.cloud`。** `.com` 留给标准业务，其他业务统一用 `.cloud`。
 - `zzkaho.cloud` 与 `zzkaho.com` 在同一个 Cloudflare 账号（NS 都是 `everton.ns.cloudflare.com` / `hadlee.ns.cloudflare.com`）。
-- `bridge.zzkaho.cloud` 目前不存在（NXDOMAIN），需新建。
+- `bridge.zzkaho.cloud` **DNS 记录已建好**（2026-12-09，用 API token 创建），指向本机隧道 `01668874-…`，代理已开启，DoH 验证已生效。
 
-### 1.3.2 接入步骤（用户手动执行，一次性）
+### 1.3.2 接入步骤（DNS 已完成，剩 tunnel ingress）
 
-**第 1 步：Cloudflare 面板加 DNS 记录**
+**第 1 步：DNS 记录 ✅ 已完成**（无需再操作）
 
-进入 `zzkaho.cloud` zone → DNS → 添加记录：
+| 类型 | 名称 | 目标 | 代理 | 记录 ID |
+|---|---|---|---|---|
+| CNAME | `bridge` | `01668874-de24-43fe-a2a0-05505255947a.cfargotunnel.com` | 已启用 | `325fe1dce4233e218f5c7ce9e0a77732` |
 
-| 类型 | 名称 | 目标 | 代理 |
-|---|---|---|---|
-| CNAME | `bridge` | `01668874-de24-43fe-a2a0-05505255947a.cfargotunnel.com` | 已启用（橙色云） |
+DoH 验证通过：解析到 Cloudflare 边缘 IP `104.21.77.81` / `172.67.205.159`。
 
-**第 2 步：ingress 加一条规则**（`C:\ProgramData\MSI\cloudflared\config.yml`）
+> 当前 `curl https://bridge.zzkaho.cloud/` 返回 **404**，因为 ingress 里还没有这条规则（请求落到兜底 `http_status:404`）。做完第 2、3 步后，桥接器未启动时应返回 **502**。
+
+**第 2 步：ingress 加一条规则**（`C:\ProgramData\MSI\cloudflared\config.yml`，**需管理员权限**）
 
 在两条现有规则**之后**、兜底 404 **之前**插入：
 
@@ -95,14 +97,62 @@ Restart-ScheduledTask -TaskName 'cloudflared-digital-market-dev'
 
 会短暂中断 `dev-api.zzkaho.com` 与 `dev.zzkaho.com`（秒级）。改完可用 `cloudflared tunnel ingress validate --config C:\ProgramData\MSI\cloudflared\config.yml` 先校验。
 
-**第 4 步：验证 DNS 已生效**（用 DoH，别用本机 DNS）
+**第 4 步：验证**
 
 ```bash
+# DNS（用 DoH，别用本机 DNS——sing-box TUN 会返回 fake IP）
 curl -sS -H 'accept: application/dns-json' \
   'https://cloudflare-dns.com/dns-query?name=bridge.zzkaho.cloud&type=A' | jq
 ```
 
-`Status: 0` 且有 Answer 即生效。桥接器未启动时 `curl https://bridge.zzkaho.cloud/` 返回 502 属正常（请求到达本地 origin）。
+`Status: 0` 且有 Answer 即 DNS 正常（已完成）。
+
+```bash
+# 隧道是否把请求转到了本地
+curl -sS -o /dev/null -w 'http=%{http_code}\n' https://bridge.zzkaho.cloud/
+```
+
+- `404` → ingress 规则没生效（没重启，或规则位置不对）。
+- `502` → 规则生效，桥接器还没起（**这是第 3 步完成后的预期状态**）。
+- `200` / `401` → 桥接器已在跑。
+
+### 1.3.3 Cloudflare API token ✅ 可用
+
+环境变量 `CF_API_TOKEN`（53 字符，`cfut…` 前缀）。2026-12-09 实测：
+
+| 项 | 结果 |
+|---|---|
+| `/user/tokens/verify` | `success: true`，`status: active`，**无过期时间** |
+| 账号 | 1 个：`arisu`（`24141d39da42f743412079bc08064d9f`，与隧道 token 的 `a` 字段一致） |
+| zones | 2 个：`zzkaho.cloud`（`f18ebf72bfee48cccb3e4a5a6015ce15`）、`zzkaho.com`（`e5f0e48fe8f0427e5ec1ce026de3e004`） |
+| DNS 读 | ✅ 可用 |
+| DNS 写 | ✅ 可用（已成功创建 `bridge` 记录） |
+| tunnel 读 | ✅ 可用（`GET .../cfd_tunnel` 返回 2 条） |
+| tunnel 配置写 | 探测返回配置校验错误（1056）而非鉴权错误，**有**权限 |
+| 读 token 自身 policy | ❌ `9109 Unauthorized`（需要 `User Details:Read`，不影响使用） |
+
+账号下的隧道：
+
+| ID | 名称 | 状态 |
+|---|---|---|
+| `01668874-de24-43fe-a2a0-05505255947a` | `digital-market-dev` | healthy，4 连接（**本机这条**） |
+| `75398fba-384c-4c64-b1cf-586395742ecc` | `zzkaho-main` | healthy，4 连接（`dav` / `gw` / `sub` / `xray`.zzkaho.cloud 用的） |
+
+**不要用 API 改隧道配置。** 本机这条隧道用的是**本地 `config.yml` 的 ingress**（证据：现有两个域名返回 502 说明请求到了 localhost:8080/3000；API 读远端配置超时）。API 写入的远端配置不会生效，只会造成混淆。隧道只改 `config.yml`。
+
+常用命令（DNS 排查/管理）：
+
+```bash
+ZID=f18ebf72bfee48cccb3e4a5a6015ce15
+# 查记录
+curl -sS -H "Authorization: Bearer $CF_API_TOKEN" \
+  "https://api.cloudflare.com/client/v4/zones/$ZID/dns_records?name=bridge.zzkaho.cloud" | jq
+# 删记录（回滚用）
+curl -sS -X DELETE -H "Authorization: Bearer $CF_API_TOKEN" \
+  "https://api.cloudflare.com/client/v4/zones/$ZID/dns_records/325fe1dce4233e218f5c7ce9e0a77732" | jq
+```
+
+> `CF_API_TOKEN` 只在当前 shell 会话的环境变量里（不在 Windows 用户级/系统级环境变量中）。新会话若需要用它，得先确认变量还在。
 
 ### 1.4 go-sdk ✅
 

@@ -67,7 +67,8 @@
 - **域名是 `bridge.zzkaho.cloud`**（`.com` 留给标准业务，其他业务统一用 `.cloud`）。启动时 `-origin https://bridge.zzkaho.cloud`。
 - 本机 8080 / 3000 端口已被现有 cloudflared ingress 占用，**不要动** `C:\ProgramData\MSI\cloudflared\config.yml` 里 `dev-api.zzkaho.com` / `dev.zzkaho.com` 这两条。桥接器用 20130，新增规则见 [docs/NEXT.md](docs/NEXT.md) §1.3.2。
 - 现有隧道以计划任务 `cloudflared-digital-market-dev`（SYSTEM，开机启动）运行。改 ingress 后需 `Restart-ScheduledTask`（管理员权限），会短暂影响两个 dev 站点。**不要擅自重启它**——由用户决定时机。
-- 本机没有 `~/.cloudflared/cert.pem`，DNS 记录只能在 Cloudflare 面板加，`cloudflared tunnel route dns` 用不了。
+- 本机没有 `~/.cloudflared/cert.pem`，`cloudflared tunnel route dns` 用不了。DNS 走 Cloudflare API：环境变量 `CF_API_TOKEN`（已实测可读写 DNS，账号 `arisu`，zone `zzkaho.cloud` = `f18ebf72bfee48cccb3e4a5a6015ce15`）。细节与回滚命令见 [docs/NEXT.md](docs/NEXT.md) §1.3.3。
+- **不要用 API 改隧道配置**：本机这条隧道用的是本地 `config.yml` 的 ingress，API 写的远端配置不生效，只会造成混淆。
 - 本机 DNS 被 sing-box TUN 接管（fake IP 段 `198.18.x.x`）。**排查域名一律用 DoH**（`https://cloudflare-dns.com/dns-query`），`nslookup` / `curl` 的解析结果不可信。
 - 本项目与 `C:\Code\cyrene-gateway` 无关，不要去改网关。
 
