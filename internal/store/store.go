@@ -1030,16 +1030,69 @@ func (s *Store) Audit(ctx context.Context, e AuditEntry) error {
 	return err
 }
 
+// AuditFilter narrows the audit log. Every field is optional; an empty one
+// matches everything, so the panel can show the whole log or one slice of it.
+type AuditFilter struct {
+	ConnectionID  string
+	WorkspaceID   string
+	Tool          string
+	PermissionKey string
+	Outcome       string
+	// Since is a unix timestamp; zero means no lower bound.
+	Since int64
+	Limit int
+}
+
 // ListAudit returns the most recent audit records.
 func (s *Store) ListAudit(ctx context.Context, limit int) ([]AuditEntry, error) {
+	return s.ListAuditFiltered(ctx, AuditFilter{Limit: limit})
+}
+
+// ListAuditFiltered returns the most recent records matching the filter.
+//
+// The clauses are built from fixed strings with the values bound as
+// parameters, so a filter value can never reach the SQL as anything but a
+// value.
+func (s *Store) ListAuditFiltered(ctx context.Context, f AuditFilter) ([]AuditEntry, error) {
+	limit := f.Limit
 	if limit <= 0 || limit > 500 {
 		limit = 100
 	}
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT at, COALESCE(connection_id, ''), COALESCE(workspace_id, ''), tool,
-		       COALESCE(permission_key, ''), COALESCE(risk, ''), args_summary, outcome,
-		       COALESCE(approval_id, ''), COALESCE(duration_ms, 0), exit_code
-		FROM audit ORDER BY at DESC, id DESC LIMIT ?`, limit)
+	var where []string
+	var args []any
+	add := func(clause string, v any) {
+		where = append(where, clause)
+		args = append(args, v)
+	}
+	if f.ConnectionID != "" {
+		add("connection_id = ?", f.ConnectionID)
+	}
+	if f.WorkspaceID != "" {
+		add("workspace_id = ?", f.WorkspaceID)
+	}
+	if f.Tool != "" {
+		add("tool = ?", f.Tool)
+	}
+	if f.PermissionKey != "" {
+		add("permission_key = ?", f.PermissionKey)
+	}
+	if f.Outcome != "" {
+		add("outcome = ?", f.Outcome)
+	}
+	if f.Since > 0 {
+		add("at >= ?", f.Since)
+	}
+	query := `SELECT at, COALESCE(connection_id, ''), COALESCE(workspace_id, ''), tool,
+	       COALESCE(permission_key, ''), COALESCE(risk, ''), args_summary, outcome,
+	       COALESCE(approval_id, ''), COALESCE(duration_ms, 0), exit_code
+	FROM audit`
+	if len(where) > 0 {
+		query += " WHERE " + strings.Join(where, " AND ")
+	}
+	query += " ORDER BY at DESC, id DESC LIMIT ?"
+	args = append(args, limit)
+
+	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}

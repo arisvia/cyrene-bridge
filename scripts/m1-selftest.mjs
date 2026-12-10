@@ -427,7 +427,7 @@ async function main() {
   // Every tool must carry the full annotation set: the platform treats a
   // missing annotation as most dangerous (docs/TOOLS.md §1).
   const mutating = new Set(['write_file', 'write_project_files', 'apply_patch',
-    'delete_file', 'restore_file', 'git_exec']);
+    'delete_file', 'restore_file', 'git_exec', 'approval_status']);
   const destructive = new Set(['delete_file', 'git_exec']);
   const openWorld = new Set(['git_exec']);
   for (const t of tools) {

@@ -103,6 +103,19 @@ details summary{cursor:pointer;color:var(--muted);font-size:.85rem;margin-top:.4
 
 <section>
 <h2>活动日志</h2>
+<div class="row" style="margin-bottom:.6rem">
+<select id="filterTool"><option value="">全部工具</option></select>
+<select id="filterPerm"><option value="">全部权限</option>
+<option value="read">read</option><option value="write">write</option>
+<option value="delete">delete</option><option value="push">push</option>
+<option value="command">command</option></select>
+<select id="filterOutcome"><option value="">全部结果</option>
+<option value="executed">executed</option><option value="denied">denied</option>
+<option value="pending">pending</option><option value="error">error</option>
+<option value="rejected">rejected</option></select>
+<button id="btnFilter">筛选</button>
+<button id="btnFilterClear">清除</button>
+</div>
 <div id="audit"></div>
 </section>
 </div>
@@ -227,17 +240,48 @@ async function refresh(){
   catch (e) { /* the toast already reported it */ }
 }
 
+// The tool filter offers the tools that have actually been called, read from
+// the unfiltered log rather than hard-coded, so a new tool appears without
+// touching this page.
+let auditTools = new Set();
 async function refreshAudit(){
   try {
-    const d = await api('/api/audit');
+    const params = new URLSearchParams();
+    for (const [id, key] of [['filterTool','tool'], ['filterPerm','permission'], ['filterOutcome','outcome']]) {
+      const v = $(id).value;
+      if (v) params.set(key, v);
+    }
+    const qs = params.toString();
+    const d = await api('/api/audit' + (qs ? '?' + qs : ''));
     const es = d.entries || [];
+    for (const e of es) if (e.tool) auditTools.add(e.tool);
+    fillToolOptions();
     $('audit').innerHTML = es.length ? '<table><tr><th>时间</th><th>连接</th><th>工具</th><th>权限</th><th>结果</th><th>摘要</th></tr>' +
       es.map(e => '<tr><td>' + fmtTime(e.at) + '</td><td><code>' + esc((e.connection_id||'').slice(0,12)) + '</code></td><td>' +
         esc(e.tool) + '</td><td>' + esc(e.permission_key||'') + '</td><td>' + esc(e.outcome) + '</td><td><code>' +
         esc(e.args_summary) + '</code></td></tr>').join('') + '</table>'
-      : '<div class="empty">还没有调用记录。</div>';
+      : '<div class="empty">没有匹配的记录。</div>';
   } catch (e) {}
 }
+
+// Options are added as tools are seen, and the current selection is kept, so
+// a filter does not reset when the log refreshes.
+function fillToolOptions(){
+  const sel = $('filterTool');
+  const have = new Set(Array.from(sel.options).map(o => o.value));
+  for (const n of Array.from(auditTools).sort()) {
+    if (have.has(n)) continue;
+    const o = document.createElement('option');
+    o.value = n; o.textContent = n;
+    sel.appendChild(o);
+  }
+}
+
+$('btnFilter').onclick = () => refreshAudit();
+$('btnFilterClear').onclick = () => {
+  for (const id of ['filterTool','filterPerm','filterOutcome']) $(id).value = '';
+  refreshAudit();
+};
 
 $('btnOpen').onclick = async () => { await api('/api/pairing/open', {}); await refresh(); };
 $('btnClose').onclick = async () => { await api('/api/pairing/close', {}); await refresh(); };

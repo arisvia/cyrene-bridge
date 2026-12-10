@@ -625,10 +625,41 @@ func (p *Server) handleApprovalDecide(w http.ResponseWriter, r *http.Request) {
 // ------------------------------------------------------------------ audit
 
 func (p *Server) handleAudit(w http.ResponseWriter, r *http.Request) {
-	entries, err := p.store.ListAudit(r.Context(), 100)
+	// The filter is read from the query string so the panel can narrow the log
+	// without a second endpoint. Every value is bound as a parameter.
+	q := r.URL.Query()
+	f := store.AuditFilter{
+		ConnectionID:  strings.TrimSpace(q.Get("connection_id")),
+		WorkspaceID:   strings.TrimSpace(q.Get("workspace_id")),
+		Tool:          strings.TrimSpace(q.Get("tool")),
+		PermissionKey: strings.TrimSpace(q.Get("permission")),
+		Outcome:       strings.TrimSpace(q.Get("outcome")),
+		Limit:         200,
+	}
+	// A filter value is a caller-supplied string, so each one is bounded the
+	// same way an audit summary is.
+	for _, v := range []*string{&f.ConnectionID, &f.WorkspaceID, &f.Tool, &f.PermissionKey, &f.Outcome} {
+		if len(*v) > maxFilterValue {
+			fail(w, http.StatusBadRequest, "bad_filter", "a filter value is too long")
+			return
+		}
+	}
+	if s := strings.TrimSpace(q.Get("since")); s != "" {
+		if n, err := strconv.ParseInt(s, 10, 64); err == nil && n > 0 {
+			f.Since = n
+		}
+	}
+
+	entries, err := p.store.ListAuditFiltered(r.Context(), f)
 	if err != nil {
 		fail(w, http.StatusInternalServerError, "unavailable", "audit log unreadable")
 		return
 	}
+	if entries == nil {
+		entries = []store.AuditEntry{}
+	}
 	util.WriteJSON(w, http.StatusOK, map[string]any{"entries": entries})
 }
+
+// maxFilterValue bounds one audit filter value.
+const maxFilterValue = 100
