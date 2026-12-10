@@ -153,6 +153,17 @@ func (s *Store) ListPendingApprovals(ctx context.Context) ([]Approval, error) {
 	return out, rows.Err()
 }
 
+// CountPendingForConnection returns how many requests one connection is
+// waiting on. The queue bound is per connection, so one connection cannot fill
+// every slot and starve the others.
+func (s *Store) CountPendingForConnection(ctx context.Context, connectionID string) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM approvals WHERE connection_id = ? AND status = ? AND expires_at > ?`,
+		connectionID, ApprovalPending, now()).Scan(&n)
+	return n, err
+}
+
 // ErrApprovalNotPending means the request was already decided, expired or
 // invalidated. The panel shows it as "no longer waiting" rather than as an
 // error.

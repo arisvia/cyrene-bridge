@@ -21,9 +21,11 @@ import (
 // after the user has had time to look at the diff.
 const ApprovalTTL = 5 * time.Minute
 
-// maxPendingApprovals bounds the requests waiting at once. Without it a
-// connection could create requests faster than anyone could answer them, and
-// the panel would be unusable.
+// maxPendingApprovals bounds the requests one connection may have waiting.
+// Without it a connection could create requests faster than anyone could
+// answer them, and the panel would be unusable. The bound is per connection
+// rather than global, so one connection cannot starve every other one's
+// approvals.
 const maxPendingApprovals = 32
 
 // Publisher is the panel's event channel, as far as the tool layer needs it.
@@ -138,17 +140,17 @@ func (s *Server) resolveWorkspace(ctx context.Context, connID, project, tool str
 // same turn; otherwise the model gets a pending request it can collect later
 // through approval_status. Nothing is executed until the owner has decided.
 func (s *Server) requestApproval(ctx context.Context, connID, project string, g *gate, req approvalRequest) (*mcp.CallToolResult, error) {
-	pending, err := s.store.ListPendingApprovals(ctx)
+	pending, err := s.store.CountPendingForConnection(ctx, connID)
 	if err != nil {
 		return nil, fmt.Errorf("the approval queue could not be read: %w", err)
 	}
-	if len(pending) >= maxPendingApprovals {
+	if pending >= maxPendingApprovals {
 		return jsonResult(map[string]any{
 			"status":  "queue_full",
 			"tool":    req.Action,
-			"message": fmt.Sprintf("there are already %d requests waiting for the owner", len(pending)),
-			"next_step": "Tell the user the approval queue is full and that they can clear it in the " +
-				"Cyrene Bridge panel. Do not retry until they say so.",
+			"message": fmt.Sprintf("this connection already has %d requests waiting for the owner", pending),
+			"next_step": "Tell the user this connection has too many requests waiting and that they can " +
+				"clear them in the Cyrene Bridge panel. Do not retry until they say so.",
 		}, true), nil
 	}
 

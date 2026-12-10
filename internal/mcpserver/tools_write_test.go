@@ -1577,3 +1577,43 @@ func TestRangeReadDoesNotHashAHugeFile(t *testing.T) {
 		t.Errorf("the state has no size or mtime to compare: %+v", got.State)
 	}
 }
+
+// One connection filling the queue must not stop another connection from
+// creating its own request.
+func TestApprovalQueueIsPerConnection(t *testing.T) {
+	h, _ := newWriteHarness(t)
+	grantPerm(t, h, "conn1", store.PermRead, store.DecisionAllow)
+	grantPerm(t, h, "conn1", store.PermWrite, store.DecisionAsk)
+
+	for i := range maxPendingApprovals {
+		if err := h.store.InsertApproval(context.Background(), store.Approval{
+			ID: fmt.Sprintf("apr_fill_%d", i), ConnectionID: "conn1", WorkspaceID: "proj",
+			Action: "write_file", PermissionKey: store.PermWrite, Risk: "normal",
+			Targets: []string{"x.txt"}, Payload: "{}",
+			PolicyRevision: 1,
+			CreatedAt:      time.Now().Unix(),
+			ExpiresAt:      time.Now().Add(time.Hour).Unix(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// conn1 is full.
+	res := call(t, h.client, "write_file", map[string]any{
+		"project": "proj", "path": "x.txt", "content": "x\n",
+	})
+	if p := payload(t, res); p["status"] != "queue_full" {
+		t.Fatalf("conn1 status = %v, want queue_full", p["status"])
+	}
+
+	// A second connection has its own budget.
+	other := h.as(t, "conn2")
+	grantPerm(t, h, "conn2", store.PermRead, store.DecisionAllow)
+	grantPerm(t, h, "conn2", store.PermWrite, store.DecisionAsk)
+	res2 := call(t, other, "write_file", map[string]any{
+		"project": "proj", "path": "y.txt", "content": "y\n",
+	})
+	if p := payload(t, res2); p["status"] == "queue_full" {
+		t.Error("conn2 was refused because conn1 filled the queue")
+	}
+}
