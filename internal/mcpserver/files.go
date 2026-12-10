@@ -289,7 +289,13 @@ func readTextFile(path, rel string, startLine, endLine int) (fileContent, error)
 	// The state is taken once, before the content is read, so the value the
 	// model gets back describes the file it was shown. A write that passes it
 	// back is then refused if the file changed in between.
-	state, err := snapshotFile(path)
+	//
+	// Hashing reads the whole file, which is what the range path exists to
+	// avoid: a 20 MB log read five lines at a time would be read in full on
+	// every call. Past the hash limit the state falls back to size and
+	// modification time, which still catches a concurrent edit and costs
+	// nothing.
+	state, err := snapshotFileBounded(path, info)
 	if err != nil {
 		return fileContent{}, err
 	}

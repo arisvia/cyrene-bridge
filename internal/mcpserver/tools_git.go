@@ -11,6 +11,7 @@ import (
 
 	"github.com/arisvia/cyrene-bridge/internal/policy"
 	"github.com/arisvia/cyrene-bridge/internal/store"
+	"github.com/arisvia/cyrene-bridge/internal/workspace"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -376,6 +377,89 @@ func classifyGit(args []string) (sub string, perm string, err error) {
 	return sub, perm, nil
 }
 
+// pathTakingOptions are the options whose value is a path git reads or writes.
+// The value is checked against the guard, because a subcommand classified as
+// read must not become a way to read a file outside the workspace:
+// `git diff --no-index -- /etc/passwd README.md` dumps the first file's
+// content with only a read grant.
+var pathTakingOptions = map[string]bool{
+	"--output": true, "--output-directory": true, "-o": true,
+	"--src-prefix": true, "--dst-prefix": true, "--prefix": true,
+	"--git-dir": true, "--work-tree": true, "--template": true,
+	"--index": true, "--exclude": true, "--pathspec-from-file": true,
+}
+
+// validateGitPaths refuses any argument that names a path outside the
+// workspace, and any option that would send output somewhere else.
+//
+// The read tools resolve every path through the guard; git_exec has to do the
+// same, or the subcommand classification is the only thing standing between a
+// read grant and any file the bridge process can open.
+func validateGitPaths(g *workspace.Guard, args []string) error {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		// An option with its value attached: --output-directory=/elsewhere.
+		if eq := strings.IndexByte(a, '='); eq > 0 && strings.HasPrefix(a, "--") {
+			name := a[:eq]
+			if pathTakingOptions[name] {
+				return fmt.Errorf("%s is not allowed: git must not read or write outside the workspace", name)
+			}
+		}
+		if pathTakingOptions[a] {
+			return fmt.Errorf("%s is not allowed: git must not read or write outside the workspace", a)
+		}
+		if a == "--" {
+			// Everything after this is a path, whatever the subcommand meant.
+			for _, p := range args[i+1:] {
+				if err := checkGitPath(g, p); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+		// A bare argument that looks like a path rather than an option, a
+		// revision or a ref name. Anything with a separator or a drive letter
+		// is treated as a path and resolved, which refuses it when it points
+		// outside.
+		if !strings.HasPrefix(a, "-") && looksLikePath(a) {
+			if err := checkGitPath(g, a); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// looksLikePath reports whether an argument names a filesystem path rather
+// than a revision, a ref or a pattern. A path with no separator and no drive
+// letter is indistinguishable from a ref name, so it is left to git.
+func looksLikePath(a string) bool {
+	return strings.ContainsAny(a, `/\`) ||
+		(len(a) > 1 && a[1] == ':') ||
+		strings.HasPrefix(a, "..")
+}
+
+// checkGitPath resolves one argument against the guard. A path that does not
+// exist is allowed only when it stays lexically inside the workspace, because
+// a write may be creating it.
+func checkGitPath(g *workspace.Guard, p string) error {
+	if p == "" {
+		return nil
+	}
+	if _, err := g.Resolve(p); err != nil {
+		if errors.Is(err, workspace.ErrNotFound) {
+			// A path that is about to be created: its parent has to be inside
+			// the workspace, which resolveForCreate checks.
+			if _, cerr := resolveForCreate(g, p); cerr != nil {
+				return fmt.Errorf("%q is outside the workspace", p)
+			}
+			return nil
+		}
+		return fmt.Errorf("%q is not usable here: %w", p, err)
+	}
+	return nil
+}
+
 func (s *Server) handleGitExec(ctx context.Context, req *mcp.CallToolRequest, in gitExecInput) (*mcp.CallToolResult, any, error) {
 	const tool = "git_exec"
 	connID := connectionID(req)
@@ -387,6 +471,13 @@ func (s *Server) handleGitExec(ctx context.Context, req *mcp.CallToolRequest, in
 	g, err := s.checkGate(ctx, connID, in.Project, permKey, tool)
 	if err != nil {
 		s.audit(ctx, connID, in.Project, tool, "sub="+sub, "denied")
+		return toolError(tool, err), nil, nil
+	}
+	// The subcommand classification says what permission is needed; it says
+	// nothing about where the arguments point. A read-classified subcommand
+	// must not become a way to read a file outside the workspace.
+	if err := validateGitPaths(g.guard, in.Args); err != nil {
+		s.audit(ctx, connID, in.Project, tool, "sub="+sub+" path rejected", "rejected")
 		return toolError(tool, err), nil, nil
 	}
 
@@ -478,6 +569,12 @@ func runGitExec(ctx context.Context, s *Server, connID, project string, g *gate,
 	if perm != a.PermissionKey {
 		return nil, fmt.Errorf("the stored request was classified as %q but its arguments now need %q",
 			a.PermissionKey, perm)
+	}
+	// The arguments are checked against the guard again here, not just
+	// classified: an approved request is permission to run what the card
+	// showed, against the workspace as it is now.
+	if err := validateGitPaths(g.guard, p.Args); err != nil {
+		return nil, err
 	}
 	out, err := execGit(ctx, g.guard.Root(), p.Args)
 	if err != nil {

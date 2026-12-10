@@ -23,14 +23,28 @@ const gitTimeout = 5 * time.Second
 // individually.
 //
 // Closed here:
-//   - core.fsmonitor   — a program git status runs
-//   - core.hooksPath   — where hooks are found
-//   - core.sshCommand  — the command used for ssh remotes
-//   - core.pager       — the pager for output
-//   - alias.<cmd>      — an alias starting with "!" is run through a shell, and
+//   - core.fsmonitor    — a program git status runs
+//   - core.hooksPath    — where hooks are found
+//   - core.sshCommand   — the command used for ssh remotes
+//   - core.pager        — the pager for output
+//   - core.editor       — the editor a commit opens
+//   - diff.external     — a program that replaces git diff's output. It runs
+//     on a plain `git diff`, so the subcommand allowlist does not help.
+//   - diff.<driver>.command / diff.<driver>.textconv — the same for a
+//     per-path diff driver
+//   - gpg.program / gpg.<format>.program — the program that signs a commit or
+//     a tag, which `git commit` invokes when commit.gpgsign is set
+//   - credential.helper — a program git runs to obtain credentials
+//   - filter.*.clean / filter.*.smudge — a program that rewrites file content
+//   - alias.<cmd>       — an alias starting with "!" is run through a shell, and
 //     git expands aliases before anything else, so an alias for a subcommand
 //     we call would execute before any other setting is consulted
-//   - protocol.allow   — no network transport at all
+//   - protocol.allow    — no network transport at all
+//
+// The per-driver and per-filter keys are multi-valued and their names come
+// from the repository, so a fixed list cannot close them. What does close them
+// is that git_exec only offers subcommands that do not consult them, and the
+// read-only git tools pass --no-ext-diff and --no-textconv.
 //
 // include.path is deliberately not touched: it is multi-valued, so -c can
 // only override one entry and a repository's own [include] still applies,
@@ -46,13 +60,43 @@ func hardenedGitArgs(args ...string) []string {
 		"-c", "core.sshCommand=",
 		"-c", "core.pager=cat",
 		"-c", "core.editor=",
+		"-c", "core.askPass=",
+		"-c", "diff.external=",
+		"-c", "diff.noprefix=false",
+		"-c", "gpg.program=",
+		"-c", "gpg.openpgp.program=",
+		"-c", "gpg.x509.program=",
+		"-c", "gpg.ssh.program=",
+		"-c", "credential.helper=",
+		"-c", "commit.gpgsign=false",
+		"-c", "tag.gpgsign=false",
 		"-c", "protocol.allow=never",
 		"-c", "safe.directory=*",
 		// Aliases for the subcommands this package runs. An empty alias
 		// cancels the definition, so git falls back to the built-in command.
+		// git_exec is the one surface that accepts an arbitrary subcommand
+		// name, and it refuses anything not on its own allowlist.
 		"-c", "alias.status=",
 		"-c", "alias.log=",
 		"-c", "alias.rev-parse=",
+		"-c", "alias.diff=",
+		"-c", "alias.add=",
+		"-c", "alias.commit=",
+		"-c", "alias.push=",
+		"-c", "alias.fetch=",
+		"-c", "alias.pull=",
+		"-c", "alias.show=",
+		"-c", "alias.branch=",
+		"-c", "alias.checkout=",
+		"-c", "alias.reset=",
+		"-c", "alias.rm=",
+		"-c", "alias.mv=",
+		"-c", "alias.merge=",
+		"-c", "alias.tag=",
+		"-c", "alias.rebase=",
+		"-c", "alias.stash=",
+		"-c", "alias.restore=",
+		"-c", "alias.switch=",
 	}, args...)
 }
 

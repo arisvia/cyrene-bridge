@@ -607,7 +607,11 @@ func (p *Server) handleApprovalDecide(w http.ResponseWriter, r *http.Request) {
 			fail(w, http.StatusInternalServerError, "unavailable", "could not widen the permission")
 			return
 		}
-		if err := p.store.MarkStale(r.Context(), a.ConnectionID, a.WorkspaceID, a.PermissionKey); err != nil {
+		// Every other request waiting on this key is invalidated; the one being
+		// decided must survive, or allow_all would approve a change that then
+		// never runs.
+		if err := p.store.MarkStaleExcept(r.Context(), a.ConnectionID, a.WorkspaceID,
+			a.PermissionKey, body.ID); err != nil {
 			fail(w, http.StatusInternalServerError, "unavailable", "could not invalidate the other pending requests")
 			return
 		}

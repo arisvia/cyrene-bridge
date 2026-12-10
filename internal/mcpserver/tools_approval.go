@@ -25,9 +25,19 @@ func (s *Server) registerApprovalTools() {
 		Title: "Approval status",
 		Description: "Check a request the owner was asked to confirm, and collect its result. " +
 			"Call this with the request_id from a result that said status \"pending\". " +
-			"A request that was approved carries the result of the change; one that was refused says so. " +
-			"Nothing is modified.",
-		Annotations: readOnlyAnnotations("Approval status"),
+			"A request the owner approved after the turn ended is carried out here, so this call can make the " +
+			"change the owner approved; one that was refused says so and changes nothing. " +
+			"Call it once per request_id and use the result.",
+		// Not read-only: a request approved after its turn timed out is
+		// carried out by this call. Declaring it read-only would tell the
+		// platform it may be called freely, which is exactly wrong.
+		Annotations: &mcp.ToolAnnotations{
+			Title:           "Approval status",
+			ReadOnlyHint:    false,
+			DestructiveHint: new(false),
+			OpenWorldHint:   new(false),
+			IdempotentHint:  false,
+		},
 	}, s.handleApprovalStatus)
 }
 
@@ -92,18 +102,28 @@ func (s *Server) handleApprovalStatus(ctx context.Context, req *mcp.CallToolRequ
 		if a.Result != "" {
 			out["result"] = rawJSON(a.Result)
 			out["next_step"] = "The change was made. Continue from the result."
-		} else {
-			// Approved but never carried out: the turn that created it timed
-			// out before the owner decided. Carry it out now rather than
-			// reporting an approval that did nothing.
-			done, err := s.executeApproved(ctx, connID, *a)
-			if err != nil {
-				out["message"] = safeErrorText(err)
-				out["next_step"] = "The request was approved but could not be carried out. Tell the user what this says."
-			} else if done != nil {
-				out["result"] = done
-				out["next_step"] = "The change was made. Continue from the result."
-			}
+			break
+		}
+		// Approved but never carried out: the turn that created it timed out
+		// before the owner decided. Carry it out now rather than reporting an
+		// approval that did nothing.
+		done, err := s.executeApproved(ctx, connID, *a)
+		switch {
+		case err != nil:
+			out["status"] = store.ApprovalFailed
+			out["message"] = safeErrorText(err)
+			out["next_step"] = "The request was approved but could not be carried out. " +
+				"Read the message, then decide whether to call the tool again with corrected arguments."
+		case done == nil:
+			// Claimed by someone else, or it lapsed before it could be
+			// claimed. Either way nothing ran here, and saying so is what lets
+			// the model decide what to do.
+			out["message"] = "The request was approved but could not be carried out: it had already lapsed " +
+				"or is being carried out elsewhere."
+			out["next_step"] = "Call the tool again so a fresh request is created against the current permission."
+		default:
+			out["result"] = done
+			out["next_step"] = "The change was made. Continue from the result."
 		}
 	case store.ApprovalExecuting:
 		out["message"] = "The change is being carried out right now."
@@ -125,8 +145,14 @@ func (s *Server) handleApprovalStatus(ctx context.Context, req *mcp.CallToolRequ
 		out["next_step"] = "Ask the user whether they still want it, then call the tool again."
 	}
 
-	s.audit(ctx, connID, a.WorkspaceID, tool, "request_id="+shortRequestID(a.ID), a.Status)
-	return jsonResult(out, a.Status != store.ApprovalPending && a.Status != store.ApprovalApproved), nil, nil
+	s.audit(ctx, connID, a.WorkspaceID, tool, "request_id="+shortRequestID(a.ID), fmt.Sprint(out["status"]))
+	// A transient state is not a failure: pending and executing are normal,
+	// and flagging them as errors would make the model treat a wait as a
+	// broken tool.
+	status := fmt.Sprint(out["status"])
+	isErr := status != store.ApprovalPending && status != store.ApprovalApproved &&
+		status != store.ApprovalExecuting
+	return jsonResult(out, isErr), nil, nil
 }
 
 // rawJSON lets a stored result travel as JSON rather than as a quoted string.

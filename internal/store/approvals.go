@@ -288,12 +288,22 @@ var staleStatuses = []string{ApprovalPending, ApprovalApproved}
 // key) that could still run. Granting or revoking a permission has to do this,
 // or a request approved under the old grant would run under the new one.
 func (s *Store) MarkStale(ctx context.Context, connectionID, workspaceID, permKey string) error {
+	return s.MarkStaleExcept(ctx, connectionID, workspaceID, permKey, "")
+}
+
+// MarkStaleExcept is MarkStale with one request left alone.
+//
+// The exclusion exists for allow_all, which both approves a request and
+// widens the permission: the request being decided must survive the
+// invalidation its own decision causes, or the owner is told the change was
+// approved and it never runs.
+func (s *Store) MarkStaleExcept(ctx context.Context, connectionID, workspaceID, permKey, exceptID string) error {
 	_, err := s.db.ExecContext(ctx, `
 		UPDATE approvals SET status = ?, decided_at = ?
 		WHERE connection_id = ? AND workspace_id = ? AND permission_key = ?
-		  AND status IN (?, ?)`,
+		  AND status IN (?, ?) AND id <> ?`,
 		ApprovalStale, now(), connectionID, workspaceID, permKey,
-		staleStatuses[0], staleStatuses[1])
+		staleStatuses[0], staleStatuses[1], exceptID)
 	return err
 }
 

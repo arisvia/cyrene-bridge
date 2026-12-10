@@ -324,6 +324,22 @@ func (s *Server) applyDecision(ctx context.Context, connID, project string, g *g
 		s.auditRisk(ctx, connID, project, req.Action, req.PermKey, req.Risk, "execution failed", "error", a.ID)
 		return toolError(req.Action, err), nil
 	}
+	// An action that reports IsError did not make the change. Recording it as
+	// executed would tell the model the opposite of what happened.
+	if res != nil && res.IsError {
+		reason := "the change could not be carried out"
+		if len(res.Content) > 0 {
+			if tc, ok := res.Content[0].(*mcp.TextContent); ok {
+				reason = tc.Text
+			}
+		}
+		_ = s.store.FailExecution(ctx, claimed.ID, reason)
+		s.auditRisk(ctx, connID, project, req.Action, req.PermKey, req.Risk,
+			"action reported a failure", "error", a.ID)
+		// The action's own result is returned unchanged: it already says what
+		// went wrong and what to do next.
+		return res, nil
+	}
 	// The result is stored so approval_status can hand it back later.
 	if body, mErr := json.Marshal(res); mErr == nil {
 		_ = s.store.CompleteExecution(ctx, claimed.ID, string(body))
@@ -389,6 +405,22 @@ func (s *Server) executeApproved(ctx context.Context, connID string, a store.App
 			claimed.Risk, "execution failed", "error", claimed.ID)
 		return nil, err
 	}
+	// An action reports its own failure through IsError: a save_conflict, a
+	// patch that no longer applies, a git command that exited non-zero. Those
+	// must not be recorded as executed and handed back under a success
+	// envelope, or the model is told the change was made when it was not.
+	if res != nil && res.IsError {
+		reason := "the change could not be carried out"
+		if len(res.Content) > 0 {
+			if tc, ok := res.Content[0].(*mcp.TextContent); ok {
+				reason = tc.Text
+			}
+		}
+		_ = s.store.FailExecution(ctx, claimed.ID, reason)
+		s.auditRisk(ctx, connID, claimed.WorkspaceID, claimed.Action, claimed.PermissionKey,
+			claimed.Risk, "action reported a failure", "error", claimed.ID)
+		return rawJSON(reason), errActionFailed
+	}
 	body, mErr := json.Marshal(res)
 	if mErr != nil {
 		_ = s.store.FailExecution(ctx, claimed.ID, "the result could not be stored")
@@ -401,3 +433,6 @@ func (s *Server) executeApproved(ctx context.Context, connID string, a store.App
 		claimed.Risk, "approved and executed", "executed", claimed.ID)
 	return rawJSON(string(body)), nil
 }
+
+// errActionFailed reports that an approved action ran but did not succeed.
+var errActionFailed = errors.New("the approved change could not be carried out")

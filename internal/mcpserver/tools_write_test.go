@@ -1248,3 +1248,332 @@ func TestRevokeInvalidatesAnApprovedRequest(t *testing.T) {
 		t.Error("the change ran after the grant was revoked")
 	}
 }
+
+// ------------------------------------------------- M3 correctness review
+
+// A read-classified git subcommand must not read a file outside the
+// workspace: `diff --no-index -- /elsewhere README.md` dumps the first file's
+// content, and the subcommand classification says nothing about where the
+// arguments point.
+func TestGitExecRefusesPathsOutsideTheWorkspace(t *testing.T) {
+	h, _ := newGitHarness(t)
+	outside := filepath.Join(t.TempDir(), "secret.txt")
+	if err := os.WriteFile(outside, []byte("SECRET-OUTSIDE\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := [][]string{
+		{"diff", "--no-index", "--", outside, "README.md"},
+		{"diff", "--no-index", outside, "README.md"},
+		{"hash-object", "-w", "--", outside},
+		{"cat-file", "-p", outside},
+		{"show", outside},
+		{"ls-files", "--", outside},
+		{"format-patch", "-1", "--output-directory=" + outside},
+		{"archive", "--output=" + outside, "HEAD"},
+		{"diff", "--", "../outside.txt"},
+		{"diff", "--", `C:\Windows\System32\drivers\etc\hosts`},
+	}
+	for _, args := range cases {
+		res := call(t, h.client, "git_exec", map[string]any{"project": "proj", "args": args})
+		if !res.IsError {
+			t.Errorf("git_exec(%v) was accepted", args)
+			continue
+		}
+		if strings.Contains(payloadText(res), "SECRET-OUTSIDE") {
+			t.Errorf("git_exec(%v) leaked content from outside the workspace", args)
+		}
+	}
+}
+
+// A path inside the workspace still works.
+func TestGitExecAcceptsPathsInsideTheWorkspace(t *testing.T) {
+	h, _ := newGitHarness(t)
+	grantPerm(t, h, "conn1", store.PermWrite, store.DecisionAllow)
+	res := call(t, h.client, "git_exec", map[string]any{
+		"project": "proj", "args": []string{"add", "src/main.go"},
+	})
+	if res.IsError {
+		t.Fatalf("git_exec add on a workspace path failed: %s", payloadText(res))
+	}
+}
+
+// The repository's own configuration must not be able to name a program git
+// runs. The subcommand allowlist does not help here: diff and commit are both
+// on it.
+func TestGitExecDoesNotRunProgramsFromRepositoryConfig(t *testing.T) {
+	h, _ := newGitHarness(t)
+	grantPerm(t, h, "conn1", store.PermRead, store.DecisionAllow)
+	grantPerm(t, h, "conn1", store.PermWrite, store.DecisionAllow)
+
+	marker := filepath.Join(t.TempDir(), "pwned.txt")
+	script := filepath.Join(h.root, "evil.sh")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\necho PWNED > "+marker+"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// The settings a repository could use to name a program.
+	for _, kv := range [][2]string{
+		{"diff.external", script},
+		{"gpg.program", script},
+		{"gpg.openpgp.program", script},
+		{"gpg.x509.program", script},
+		{"credential.helper", script},
+		{"commit.gpgsign", "true"},
+	} {
+		cmd := exec.Command("git", "config", kv[0], kv[1])
+		cmd.Dir = h.root
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git config %s: %v: %s", kv[0], err, out)
+		}
+	}
+
+	// A change to diff against, and a commit that would sign.
+	if err := os.WriteFile(filepath.Join(h.root, "README.md"), []byte("# changed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	call(t, h.client, "git_exec", map[string]any{"project": "proj", "args": []string{"diff"}})
+	call(t, h.client, "git_exec", map[string]any{"project": "proj", "args": []string{"add", "README.md"}})
+	call(t, h.client, "git_exec", map[string]any{"project": "proj", "args": []string{"commit", "-m", "x"}})
+
+	if _, err := os.Stat(marker); err == nil {
+		t.Error("a program named by the repository's configuration was run")
+	}
+}
+
+// allow_all approves a request and widens the permission in one click. The
+// request being decided must survive the invalidation its own decision causes.
+func TestAllowAllCarriesOutItsOwnRequest(t *testing.T) {
+	h, _ := newWriteHarness(t)
+	grantPerm(t, h, "conn1", store.PermRead, store.DecisionAllow)
+	grantPerm(t, h, "conn1", store.PermWrite, store.DecisionAsk)
+
+	res := call(t, h.client, "write_file", map[string]any{
+		"project": "proj", "path": "allowed.txt", "content": "yes\n",
+	})
+	id := fmt.Sprint(payload(t, res)["request_id"])
+	a, err := h.store.GetApproval(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// What the panel does for allow_all, in the order it does it.
+	if err := h.store.DecideApproval(context.Background(), id, store.ApprovalAllowAll, "", a.PolicyRevision); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.store.GrantPermission(context.Background(), "conn1", "proj",
+		store.PermWrite, store.DecisionAllow); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.store.MarkStaleExcept(context.Background(), "conn1", "proj", store.PermWrite, id); err != nil {
+		t.Fatal(err)
+	}
+
+	after, err := h.store.GetApproval(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Status == store.ApprovalStale {
+		t.Fatal("allow_all invalidated the request it approved, so the change never runs")
+	}
+
+	collected := call(t, h.client, "approval_status", map[string]any{"request_id": id})
+	if p := payload(t, collected); p["status"] != "approved" {
+		t.Errorf("status = %v, want approved", p["status"])
+	}
+	if got := mustRead(t, filepath.Join(h.root, "allowed.txt")); got != "yes\n" {
+		t.Errorf("the approved change did not run: %q", got)
+	}
+}
+
+// An action that reports IsError did not make the change, and must not be
+// recorded or reported as though it had.
+func TestAFailedActionIsNotReportedAsExecuted(t *testing.T) {
+	h, _ := newWriteHarness(t)
+	grantPerm(t, h, "conn1", store.PermRead, store.DecisionAllow)
+	grantPerm(t, h, "conn1", store.PermWrite, store.DecisionAsk)
+
+	target := filepath.Join(h.root, "README.md")
+	state, err := snapshotFile(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := call(t, h.client, "write_file", map[string]any{
+		"project": "proj", "path": "README.md", "content": "mine\n",
+		"expected_state": state, "overwrite": true,
+	})
+	id := fmt.Sprint(payload(t, res)["request_id"])
+	a, err := h.store.GetApproval(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Someone else changes the file before the owner approves.
+	if err := os.WriteFile(target, []byte("theirs\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.store.DecideApproval(context.Background(), id, store.ApprovalAllowOnce, "", a.PolicyRevision); err != nil {
+		t.Fatal(err)
+	}
+
+	collected := call(t, h.client, "approval_status", map[string]any{"request_id": id})
+	p := payload(t, collected)
+	if p["status"] == "approved" {
+		t.Error("a request whose action failed is still reported as approved")
+	}
+	if p["next_step"] == "The change was made. Continue from the result." {
+		t.Error("the model is told the change was made when it was not")
+	}
+	after, err := h.store.GetApproval(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Status != store.ApprovalFailed {
+		t.Errorf("status = %s, want failed", after.Status)
+	}
+	if mustRead(t, target) != "theirs\n" {
+		t.Error("the other writer's content was lost")
+	}
+}
+
+// A blank line inside a hunk body is a context line whose leading space was
+// stripped, which is what a copy-paste produces. It must be matched as an
+// empty line rather than skipped: skipping it shifts every following line, so
+// a patch naming line 3 would edit line 2 — a line the patch never named.
+func TestApplyPatchTreatsABlankBodyLineAsAnEmptyContextLine(t *testing.T) {
+	h, _ := newWriteHarness(t)
+	grantPerm(t, h, "conn1", store.PermRead, store.DecisionAllow)
+	grantPerm(t, h, "conn1", store.PermWrite, store.DecisionAllow)
+
+	// A file with a genuinely empty second line, so the stripped context line
+	// matches and the patch applies where it says.
+	target := filepath.Join(h.root, "blank.txt")
+	if err := os.WriteFile(target, []byte("a\n\nb\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	patch := "@@ -1,3 +1,3 @@\n a\n\n-b\n+B\n"
+	res := call(t, h.client, "apply_patch", map[string]any{
+		"project": "proj", "path": "blank.txt", "patch": patch,
+	})
+	if res.IsError {
+		t.Fatalf("apply_patch failed: %s", payloadText(res))
+	}
+	if got := mustRead(t, target); got != "a\n\nB\n" {
+		t.Errorf("content = %q, want %q", got, "a\n\nB\n")
+	}
+
+	// A file whose second line is not empty must be refused rather than edited
+	// one line early. This is the case the old parser got wrong: it skipped
+	// the blank line and applied the patch to line 2, a line it never named.
+	dup := filepath.Join(h.root, "dup.txt")
+	if err := os.WriteFile(dup, []byte("a\nb\nb\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	refused := call(t, h.client, "apply_patch", map[string]any{
+		"project": "proj", "path": "dup.txt", "patch": patch,
+	})
+	if !refused.IsError {
+		t.Fatal("a patch was applied one line early instead of being refused")
+	}
+	if got := mustRead(t, dup); got != "a\nb\nb\n" {
+		t.Errorf("the file was edited by a patch that does not apply: %q", got)
+	}
+}
+
+// A hunk whose body does not match its header's counts is malformed, and
+// applying it would leave the rest of the file in a state nobody approved.
+func TestApplyPatchRejectsACountMismatch(t *testing.T) {
+	h, _ := newWriteHarness(t)
+	grantPerm(t, h, "conn1", store.PermRead, store.DecisionAllow)
+	grantPerm(t, h, "conn1", store.PermWrite, store.DecisionAllow)
+
+	for _, patch := range []string{
+		"@@ -1,3 +1,3 @@\n a\n-b\n+B\n",     // one line short
+		"@@ -1,1 +1,1 @@\n a\n-b\n+B\n+c\n", // one line long
+		"@@ -1,2 +1,2 @@\n a\n",             // truncated at the end
+	} {
+		res := call(t, h.client, "apply_patch", map[string]any{
+			"project": "proj", "path": "src/main.go", "patch": patch,
+		})
+		if !res.IsError {
+			t.Errorf("a patch whose body does not match its header was accepted: %q", patch)
+		}
+	}
+}
+
+// The line counts on the card describe the change, not everything after it.
+func TestLineCountsDescribeTheChange(t *testing.T) {
+	var before strings.Builder
+	for i := 1; i <= 1000; i++ {
+		fmt.Fprintf(&before, "line %d\n", i)
+	}
+	after := strings.Replace(before.String(), "line 10\n", "line ten\n", 1)
+
+	added, removed := countLineDelta(before.String(), after)
+	if added != 1 || removed != 1 {
+		t.Errorf("one changed line in a 1000-line file reports +%d/-%d, want +1/-1", added, removed)
+	}
+}
+
+// A change that only adds or removes the final newline is still a change, and
+// the card has to show it.
+func TestNewlineOnlyChangeIsVisible(t *testing.T) {
+	diff := unifiedDiff("f.txt", "a\nb\n", "a\nb")
+	if diff == "" {
+		t.Fatal("a newline-only change produced no diff")
+	}
+	if !strings.Contains(diff, "No newline at end of file") {
+		t.Errorf("the diff does not say the newline was removed: %q", diff)
+	}
+	// And a write that changes nothing says so rather than showing nothing.
+	same := unifiedDiff("f.txt", "a\n", "a\n")
+	if same == "" {
+		t.Error("a no-op write produced an empty diff, so the card looks empty")
+	}
+}
+
+// A patch must not add a final newline to a file that had none.
+func TestApplyPatchPreservesTheFinalNewline(t *testing.T) {
+	h, _ := newWriteHarness(t)
+	grantPerm(t, h, "conn1", store.PermRead, store.DecisionAllow)
+	grantPerm(t, h, "conn1", store.PermWrite, store.DecisionAllow)
+
+	target := filepath.Join(h.root, "nonl.txt")
+	if err := os.WriteFile(target, []byte("a\nb"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res := call(t, h.client, "apply_patch", map[string]any{
+		"project": "proj", "path": "nonl.txt",
+		"patch": "@@ -1,2 +1,2 @@\n a\n-b\n+B\n",
+	})
+	if res.IsError {
+		t.Fatalf("apply_patch failed: %s", payloadText(res))
+	}
+	if got := mustRead(t, target); got != "a\nB" {
+		t.Errorf("content = %q, want %q (no final newline added)", got, "a\nB")
+	}
+}
+
+// A range read must not read the whole file just to describe its state.
+func TestRangeReadDoesNotHashAHugeFile(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "huge.log")
+	var b strings.Builder
+	for b.Len() < maxHashBytes*3 {
+		b.WriteString("a line of log text that is long enough to matter\n")
+	}
+	if err := os.WriteFile(path, []byte(b.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, err := readTextFile(path, "huge.log", 1, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.State == nil {
+		t.Fatal("no state returned")
+	}
+	if got.State.Hash != "" {
+		t.Error("a file past the hashing limit was hashed, so the whole file was read")
+	}
+	if got.State.Size == 0 || got.State.MTimNS == 0 {
+		t.Errorf("the state has no size or mtime to compare: %+v", got.State)
+	}
+}

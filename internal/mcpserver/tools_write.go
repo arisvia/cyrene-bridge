@@ -39,6 +39,11 @@ type fileState struct {
 
 // snapshotFile records a file's state. A missing file is a state too: writing
 // a new file must fail if someone created it first.
+// maxHashBytes bounds the file size whose state carries a content hash. Past
+// it the state falls back to size and modification time, so a range read of a
+// 20 MB log does not read the whole file just to describe it.
+const maxHashBytes = 1 << 20 // 1 MiB
+
 func snapshotFile(path string) (fileState, error) {
 	info, err := os.Stat(path)
 	if err != nil {
@@ -47,20 +52,27 @@ func snapshotFile(path string) (fileState, error) {
 		}
 		return fileState{}, err
 	}
+	return snapshotFileBounded(path, info)
+}
+
+// snapshotFileBounded is snapshotFile with the caller's FileInfo, so a reader
+// that already stat'ed the file does not do it twice.
+func snapshotFileBounded(path string, info os.FileInfo) (fileState, error) {
 	if !info.Mode().IsRegular() {
 		return fileState{}, fmt.Errorf("not a regular file")
+	}
+	st := fileState{Exists: true, Size: info.Size(), MTimNS: info.ModTime().UnixNano()}
+	if info.Size() > maxHashBytes {
+		// No hash: sameAs falls back to size and mtime for this file.
+		return st, nil
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return fileState{}, err
 	}
 	sum := sha256.Sum256(data)
-	return fileState{
-		Exists: true,
-		Size:   info.Size(),
-		MTimNS: info.ModTime().UnixNano(),
-		Hash:   hex.EncodeToString(sum[:]),
-	}, nil
+	st.Hash = hex.EncodeToString(sum[:])
+	return st, nil
 }
 
 // sameAs reports whether the file still matches a recorded state.
@@ -71,12 +83,14 @@ func (f fileState) sameAs(other fileState) bool {
 	if !f.Exists {
 		return true
 	}
-	// The hash is authoritative; size and mtime only short-circuit the
-	// comparison for a large unchanged file.
-	if f.Hash != other.Hash {
-		return false
+	// A state without a hash was taken for a file past the hashing limit, so
+	// size and modification time are what there is to compare. Both sides must
+	// be in the same mode, otherwise a hashed state would be compared against
+	// an unhashed one by size alone.
+	if f.Hash == "" || other.Hash == "" {
+		return f.Hash == other.Hash && f.Size == other.Size && f.MTimNS == other.MTimNS
 	}
-	return true
+	return f.Hash == other.Hash
 }
 
 // writeOutcome is what a completed write reports.
@@ -246,42 +260,61 @@ func applyWrite(plan *writePlan) error {
 // errSaveConflict reports that the file changed since the model read it.
 var errSaveConflict = errors.New("the file changed on disk since it was read")
 
-// countLineDelta reports how many lines a change adds and removes. It is a
-// whole-file comparison rather than a real diff, which is enough for the
-// approval card's "N lines changed" summary.
+// countLineDelta reports how many lines a change adds and removes.
+//
+// The common prefix and the common suffix are both elided, so one line
+// changed in the middle of a 1000-line file reports +1/-1 rather than
+// +991/-991. Without the suffix the card would describe every change as a
+// rewrite of everything after it, which is not what the owner is approving.
 func countLineDelta(before, after string) (added, removed int) {
 	if before == after {
 		return 0, 0
 	}
-	oldLines := strings.Split(before, "\n")
-	newLines := strings.Split(after, "\n")
-	// A trailing newline makes an empty final element that is not a line.
-	if n := len(oldLines); n > 0 && oldLines[n-1] == "" {
-		oldLines = oldLines[:n-1]
+	oldLines := splitLines(before)
+	newLines := splitLines(after)
+
+	start := 0
+	for start < len(oldLines) && start < len(newLines) && oldLines[start] == newLines[start] {
+		start++
 	}
-	if n := len(newLines); n > 0 && newLines[n-1] == "" {
-		newLines = newLines[:n-1]
+	endOld, endNew := len(oldLines), len(newLines)
+	for endOld > start && endNew > start && oldLines[endOld-1] == newLines[endNew-1] {
+		endOld--
+		endNew--
 	}
-	common := 0
-	for common < len(oldLines) && common < len(newLines) && oldLines[common] == newLines[common] {
-		common++
-	}
-	removed = len(oldLines) - common
-	added = len(newLines) - common
+	removed = endOld - start
+	added = endNew - start
 	return added, removed
 }
 
 // unifiedDiff renders a whole-file change in unified format, truncated to
 // maxDiffBytes. A large change is reported by its counts rather than by a diff
 // too big to read.
+//
+// A change that only adds or removes the final newline produces no differing
+// lines, so it would render as a hunk with nothing in it — a card asking the
+// owner to approve an invisible modification. The newline state is therefore
+// stated explicitly, as git does with its own marker.
 func unifiedDiff(path, before, after string) string {
 	if before == after {
-		return ""
+		// A write that changes nothing still rewrites the file, and the card
+		// has to say so rather than showing an empty diff.
+		return fmt.Sprintf("--- a/%s\n+++ b/%s\n@@ no change @@\n", path, path)
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "--- a/%s\n+++ b/%s\n", path, path)
 	oldLines := splitLines(before)
 	newLines := splitLines(after)
+	oldFinal := strings.HasSuffix(before, "\n")
+	newFinal := strings.HasSuffix(after, "\n")
+	if oldFinal != newFinal {
+		if !oldFinal {
+			b.WriteString("\\ No newline at end of file in a/" + path + "\n")
+		}
+		if !newFinal {
+			b.WriteString("\\ No newline at end of file in b/" + path + "\n")
+		}
+	}
 
 	// Common prefix and suffix are elided, so the hunks start where the change
 	// actually is.

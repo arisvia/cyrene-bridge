@@ -444,9 +444,12 @@ func TestEveryToolIsAnnotated(t *testing.T) {
 		"approval_status",
 	}
 	// The tools that change something, and the ones that do not.
+	// approval_status is in the first group because a request the owner
+	// approved after its turn timed out is carried out by that call.
 	mutating := map[string]bool{
 		"write_file": true, "write_project_files": true, "apply_patch": true,
 		"delete_file": true, "restore_file": true, "git_exec": true,
+		"approval_status": true,
 	}
 	destructive := map[string]bool{"delete_file": true, "git_exec": true}
 	openWorld := map[string]bool{"git_exec": true}
