@@ -3,6 +3,7 @@ package workspace
 import (
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -291,5 +292,100 @@ func TestNewRejectsAFileRoot(t *testing.T) {
 	mustWrite(t, f, "x")
 	if _, err := New(f, ""); err == nil {
 		t.Error("New accepted a file as a workspace root")
+	}
+}
+
+// A Windows junction is reported as ModeIrregular, not ModeSymlink, so
+// filepath.EvalSymlinks hands it back unresolved and a containment test on that
+// string passes. The guard has to follow it by hand.
+func TestResolveRefusesAJunctionToOutside(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("junctions only exist on Windows")
+	}
+	root := newFixture(t)
+	g := newGuard(t, root, "")
+
+	outside := t.TempDir()
+	mustWrite(t, filepath.Join(outside, "id_rsa"), "PRIVATE KEY\n")
+	link := filepath.Join(root, "out")
+	if err := exec.Command("cmd", "/c", "mklink", "/J", link, outside).Run(); err != nil {
+		t.Skipf("this machine cannot create a junction: %v", err)
+	}
+
+	if _, err := g.Resolve("out"); !errors.Is(err, ErrOutsideWorkspace) {
+		t.Errorf("Resolve through a junction = %v, want ErrOutsideWorkspace", err)
+	}
+	if _, err := g.Resolve("out/id_rsa"); !errors.Is(err, ErrOutsideWorkspace) {
+		t.Errorf("Resolve through a junction = %v, want ErrOutsideWorkspace", err)
+	}
+}
+
+// A junction that stays inside the workspace is legitimate and must work.
+func TestResolveAllowsAnInternalJunction(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("junctions only exist on Windows")
+	}
+	root := newFixture(t)
+	g := newGuard(t, root, "")
+	link := filepath.Join(root, "alias")
+	if err := exec.Command("cmd", "/c", "mklink", "/J", link, filepath.Join(root, "src")).Run(); err != nil {
+		t.Skipf("this machine cannot create a junction: %v", err)
+	}
+	if _, err := g.Resolve("alias/main.go"); err != nil {
+		t.Errorf("Resolve through an internal junction: %v", err)
+	}
+}
+
+// Win32 ignores trailing dots and spaces in a path component, so ".git." opens
+// ".git". The protected-path test has to see the name that will be opened.
+func TestResolveRefusesTrailingDotsAndSpacesOnProtectedNames(t *testing.T) {
+	root := newFixture(t)
+	g := newGuard(t, root, "")
+	for _, rel := range []string{".git./config", ".git /config", ".GIT./config", ".git. /config"} {
+		_, err := g.Resolve(rel)
+		if err == nil {
+			t.Errorf("Resolve(%q) succeeded; the protected name is reachable", rel)
+			continue
+		}
+		if !errors.Is(err, ErrProtectedPath) && !errors.Is(err, ErrNotFound) {
+			t.Errorf("Resolve(%q) = %v, want protected or not found", rel, err)
+		}
+	}
+}
+
+// The same trick against the state directory must not reach the master key.
+func TestResolveRefusesTrailingDotsOnTheStateDirectory(t *testing.T) {
+	root := t.TempDir()
+	state := filepath.Join(root, ".state")
+	mustMkdir(t, state)
+	mustWrite(t, filepath.Join(state, "secret.key"), "MASTERKEY\n")
+	g := newGuard(t, root, state)
+
+	for _, rel := range []string{".state./secret.key", ".state /secret.key"} {
+		_, err := g.Resolve(rel)
+		if err == nil {
+			t.Errorf("Resolve(%q) succeeded; the state directory is reachable", rel)
+			continue
+		}
+		if !errors.Is(err, ErrProtectedPath) && !errors.Is(err, ErrNotFound) {
+			t.Errorf("Resolve(%q) = %v, want protected or not found", rel, err)
+		}
+	}
+}
+
+// A cycle of links must fail rather than spin.
+func TestResolveRefusesALinkCycle(t *testing.T) {
+	root := newFixture(t)
+	g := newGuard(t, root, "")
+	a := filepath.Join(root, "a")
+	b := filepath.Join(root, "b")
+	if err := os.Symlink(b, a); err != nil {
+		t.Skipf("this platform cannot create symlinks: %v", err)
+	}
+	if err := os.Symlink(a, b); err != nil {
+		t.Skipf("this platform cannot create symlinks: %v", err)
+	}
+	if _, err := g.Resolve("a"); err == nil {
+		t.Error("Resolve through a link cycle succeeded")
 	}
 }

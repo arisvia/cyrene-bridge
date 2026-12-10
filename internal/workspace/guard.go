@@ -100,7 +100,7 @@ func (g *Guard) Resolve(rel string) (string, error) {
 		return "", ErrOutsideWorkspace
 	}
 
-	real, err := filepath.EvalSymlinks(abs)
+	real, err := resolveLinks(abs)
 	if err != nil {
 		// A path whose parent is a file, or a broken link, is also "not there".
 		return "", ErrNotFound
@@ -113,6 +113,85 @@ func (g *Guard) Resolve(rel string) (string, error) {
 		return "", err
 	}
 	return real, nil
+}
+
+// maxLinkHops bounds link resolution, so a cycle of links fails instead of
+// spinning.
+const maxLinkHops = 16
+
+// resolveLinks follows every link in the path, including Windows junctions.
+//
+// filepath.EvalSymlinks alone is not enough: on Windows a junction (mount
+// point) is reported as ModeIrregular rather than ModeSymlink, so EvalSymlinks
+// treats it as an ordinary directory and hands it back unresolved. A junction
+// inside the workspace pointing at C:\Users\me\.ssh would then pass the
+// containment test and be listed or read as if it were workspace content.
+//
+// Each component is walked in turn, because a link in the middle of a path is
+// invisible to a single Lstat on the full path: Lstat("out/id_rsa") stats the
+// file, not the junction named "out". Walking component by component also
+// means a link that points back up the tree cannot be used to re-enter the
+// workspace under a name the protected-path test would not recognise.
+func resolveLinks(abs string) (string, error) {
+	vol := filepath.VolumeName(abs)
+	rest := strings.TrimPrefix(abs, vol)
+	parts := strings.Split(rest, string(filepath.Separator))
+
+	current := vol + string(filepath.Separator)
+	for _, part := range parts {
+		if part == "" {
+			continue
+		}
+		next := filepath.Join(current, part)
+		// Resolve this component, following links until a real entry is
+		// reached. A cycle is bounded by maxLinkHops.
+		resolved, err := followOne(next)
+		if err != nil {
+			return "", err
+		}
+		current = resolved
+	}
+	return normaliseComponents(current), nil
+}
+
+// followOne resolves a single path component, following links until it names
+// a real entry.
+func followOne(path string) (string, error) {
+	current := path
+	for hop := 0; hop < maxLinkHops; hop++ {
+		info, err := os.Lstat(current)
+		if err != nil {
+			return "", err
+		}
+		if info.Mode()&os.ModeSymlink == 0 && info.Mode()&os.ModeIrregular == 0 {
+			return current, nil
+		}
+		dest, err := os.Readlink(current)
+		if err != nil {
+			return "", err
+		}
+		if !filepath.IsAbs(dest) {
+			dest = filepath.Join(filepath.Dir(current), dest)
+		}
+		current = filepath.Clean(dest)
+	}
+	return "", errors.New("too many levels of symbolic links")
+}
+
+// normaliseComponents strips the trailing dots and spaces Win32 ignores when
+// it opens a name, so ".git." and ".git " are recognised as ".git". A
+// component that would normalise away entirely is left alone, so the open
+// fails rather than silently reaching a different name.
+func normaliseComponents(p string) string {
+	vol := filepath.VolumeName(p)
+	rest := strings.TrimPrefix(p, vol)
+	parts := strings.Split(rest, string(filepath.Separator))
+	for i, part := range parts {
+		if trimmed := strings.TrimRight(part, ". "); trimmed != "" {
+			parts[i] = trimmed
+		}
+	}
+	return vol + strings.Join(parts, string(filepath.Separator))
 }
 
 // validateSyntax rejects strings that cannot be a path inside a workspace,
