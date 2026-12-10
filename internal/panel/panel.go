@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/arisvia/cyrene-bridge/internal/cmdrisk"
 	"github.com/arisvia/cyrene-bridge/internal/config"
 	"github.com/arisvia/cyrene-bridge/internal/oauth"
 	"github.com/arisvia/cyrene-bridge/internal/store"
@@ -27,6 +28,22 @@ type Server struct {
 	store  *store.Store
 	events *Broadcaster
 	auth   *Auth
+	// jobs reaches the MCP layer's running commands. The panel does not own
+	// the process trees, so it asks the layer that does rather than reaching
+	// for a process id itself.
+	jobs JobControl
+}
+
+// JobControl is the part of the MCP layer the panel needs to show and stop
+// running commands. Declaring it here keeps the panel from importing the MCP
+// package, the same way Publisher keeps the MCP layer from importing the
+// panel.
+type JobControl interface {
+	// StopJob ends a command and its whole process tree, and returns once
+	// they are gone.
+	StopJob(id, reason string) error
+	// JobLogTail returns the end of a job's two streams and their full sizes.
+	JobLogTail(id string, tailBytes int64) (stdout, stderr string, outSize, errSize int64, err error)
 }
 
 // New returns a panel Server. auth must be non-nil: every route but login
@@ -37,6 +54,9 @@ func New(cfg *config.Config, s *store.Store, auth *Auth) *Server {
 
 // Events exposes the broadcaster so the MCP layer can publish activity.
 func (p *Server) Events() *Broadcaster { return p.events }
+
+// SetJobControl attaches the layer that owns running commands.
+func (p *Server) SetJobControl(j JobControl) { p.jobs = j }
 
 // Register mounts the panel routes on mux.
 func (p *Server) Register(mux *http.ServeMux) {
@@ -59,6 +79,15 @@ func (p *Server) Register(mux *http.ServeMux) {
 	// carry the same session and CSRF requirements as a policy change.
 	mux.HandleFunc("GET /api/approvals", p.requireSession(p.handleApprovals))
 	mux.HandleFunc("POST /api/approvals/decide", p.requireSession(p.handleApprovalDecide))
+	// Running commands. Stopping one ends a process tree, so it carries the
+	// same session and CSRF requirements as a policy change.
+	mux.HandleFunc("GET /api/jobs", p.requireSession(p.handleJobs))
+	mux.HandleFunc("GET /api/jobs/log", p.requireSession(p.handleJobLog))
+	mux.HandleFunc("POST /api/jobs/stop", p.requireSession(p.handleJobStop))
+	// Registered tasks are the commands the model may run by name, so
+	// changing them is a policy change.
+	mux.HandleFunc("GET /api/tasks", p.requireSession(p.handleTasks))
+	mux.HandleFunc("POST /api/tasks", p.requireSession(p.handleSetTasks))
 }
 
 // local rejects anything that did not really originate on this machine.
@@ -409,16 +438,17 @@ func (p *Server) handleGrant(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusNotFound, "unknown_workspace", "no such workspace is registered")
 		return
 	}
-	// M3 opens write, delete and push. Command execution is M4, so `command`
-	// stays deny however it is asked for (docs/NEXT.md decision 4).
-	if body.Permission == store.PermCommand {
-		fail(w, http.StatusBadRequest, "not_available",
-			"the \"command\" permission is not available in this build; command execution arrives with a later milestone")
-		return
+	// command is grantable now, but it never becomes allow: a command can do
+	// anything the bridge's own user can do, so every one of them is confirmed
+	// on its own card. Asking for allow is clamped to ask rather than
+	// refused, so the panel's control works and still cannot widen it
+	// (docs/SECURITY.md §4.1).
+	if body.Permission == store.PermCommand && body.Decision == store.DecisionAllow {
+		body.Decision = store.DecisionAsk
 	}
-	// push is the one permission that cannot be undone from the working tree,
-	// so it never becomes allow: it stays at ask, which means every push is
-	// confirmed on its own card.
+	// push is the other permission that cannot be undone from the working
+	// tree, so it never becomes allow either: it stays at ask, which means
+	// every push is confirmed on its own card.
 	if body.Permission == store.PermPush && body.Decision == store.DecisionAllow {
 		body.Decision = store.DecisionAsk
 	}
@@ -591,25 +621,50 @@ func (p *Server) handleApprovalDecide(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// allow_all also turns the permission itself to allow, which is a policy
-	// change and invalidates whatever else was waiting on it. The clamps the
-	// grant endpoint applies apply here too: command stays unavailable and
-	// push never becomes allow.
-	if body.Decision == store.ApprovalAllowAll {
-		if a.PermissionKey == store.PermCommand || a.PermissionKey == store.PermPush {
-			// The card must not have offered it; refuse rather than widen.
-			fail(w, http.StatusBadRequest, "not_available",
-				"the "+a.PermissionKey+" permission cannot be widened to allow")
-			return
+	// allow_all turns the permission itself to allow, and allow_similar
+	// records a command prefix. Both are policy changes and invalidate whatever
+	// else was waiting on the key. The clamps the grant endpoint applies apply
+	// here too: command never becomes allow and push never becomes allow.
+	if body.Decision == store.ApprovalAllowAll || body.Decision == store.ApprovalAllowSimilar {
+		if body.Decision == store.ApprovalAllowAll {
+			if a.PermissionKey == store.PermCommand || a.PermissionKey == store.PermPush {
+				// The card must not have offered it; refuse rather than widen.
+				fail(w, http.StatusBadRequest, "not_available",
+					"the "+a.PermissionKey+" permission cannot be widened to allow")
+				return
+			}
+			if _, err := p.store.GrantPermission(r.Context(), a.ConnectionID, a.WorkspaceID,
+				a.PermissionKey, store.DecisionAllow); err != nil {
+				fail(w, http.StatusInternalServerError, "unavailable", "could not widen the permission")
+				return
+			}
+		} else {
+			// allow_similar records the command's prefix. It is offered only
+			// for a command whose whole effect is described by one word, and
+			// the prefix is recomputed here rather than taken from the
+			// request, so a hand-made card cannot record a prefix the
+			// classifier would not have produced.
+			if a.PermissionKey != store.PermCommand {
+				fail(w, http.StatusBadRequest, "decision_not_offered",
+					"allow_similar only applies to commands")
+				return
+			}
+			analysis := cmdrisk.Analyse(a.Command)
+			if !analysis.AllowsSimilar() {
+				fail(w, http.StatusBadRequest, "decision_not_offered",
+					"this command has no single prefix that describes what it runs")
+				return
+			}
+			if _, err := p.store.AddCommandPrefix(r.Context(), a.ConnectionID,
+				a.WorkspaceID, analysis.Prefix); err != nil {
+				fail(w, http.StatusInternalServerError, "unavailable",
+					"the command prefix could not be recorded")
+				return
+			}
 		}
-		if _, err := p.store.GrantPermission(r.Context(), a.ConnectionID, a.WorkspaceID,
-			a.PermissionKey, store.DecisionAllow); err != nil {
-			fail(w, http.StatusInternalServerError, "unavailable", "could not widen the permission")
-			return
-		}
-		// Every other request waiting on this key is invalidated; the one being
-		// decided must survive, or allow_all would approve a change that then
-		// never runs.
+		// Every other request waiting on this key is invalidated; the one
+		// being decided must survive, or the decision would approve a change
+		// that then never runs.
 		if err := p.store.MarkStaleExcept(r.Context(), a.ConnectionID, a.WorkspaceID,
 			a.PermissionKey, body.ID); err != nil {
 			fail(w, http.StatusInternalServerError, "unavailable", "could not invalidate the other pending requests")
@@ -663,3 +718,135 @@ func (p *Server) handleAudit(w http.ResponseWriter, r *http.Request) {
 
 // maxFilterValue bounds one audit filter value.
 const maxFilterValue = 100
+
+// -------------------------------------------------------------------- jobs
+
+// handleJobs lists the commands the bridge has started, newest first.
+//
+// The panel is the owner's, so it shows every connection's jobs; the tool layer
+// scopes command_status to the connection that started the job.
+func (p *Server) handleJobs(w http.ResponseWriter, r *http.Request) {
+	jobs, err := p.store.ListAllJobs(r.Context(), 100)
+	if err != nil {
+		fail(w, http.StatusInternalServerError, "unavailable", "the command list could not be read")
+		return
+	}
+	if jobs == nil {
+		jobs = []store.Job{}
+	}
+	util.WriteJSON(w, http.StatusOK, map[string]any{"jobs": jobs})
+}
+
+// handleJobLog returns the end of a job's two streams.
+//
+// The tail is bounded here, not by the caller, so a log cannot be used to pull
+// a whole build's output into the panel in one request.
+func (p *Server) handleJobLog(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.URL.Query().Get("id"))
+	if id == "" || len(id) > maxFilterValue {
+		fail(w, http.StatusBadRequest, "bad_request", "id is required")
+		return
+	}
+	if _, err := p.store.GetJob(r.Context(), id); err != nil {
+		fail(w, http.StatusNotFound, "unknown_job", "no such command")
+		return
+	}
+	if p.jobs == nil {
+		fail(w, http.StatusServiceUnavailable, "unavailable", "command control is not attached")
+		return
+	}
+	out, errText, outSize, errSize, err := p.jobs.JobLogTail(id, maxPanelLogBytes)
+	if err != nil {
+		fail(w, http.StatusInternalServerError, "unavailable", "the command's output could not be read")
+		return
+	}
+	util.WriteJSON(w, http.StatusOK, map[string]any{
+		"id": id, "stdout": out, "stderr": errText,
+		"stdout_size": outSize, "stderr_size": errSize,
+		"truncated": outSize > maxPanelLogBytes || errSize > maxPanelLogBytes,
+	})
+}
+
+// maxPanelLogBytes bounds what one log request returns to the panel.
+const maxPanelLogBytes = 32 << 10
+
+func (p *Server) handleJobStop(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ID string `json:"id"`
+	}
+	if !decode(w, r, &body) {
+		return
+	}
+	if body.ID == "" {
+		fail(w, http.StatusBadRequest, "bad_request", "id is required")
+		return
+	}
+	if _, err := p.store.GetJob(r.Context(), body.ID); err != nil {
+		fail(w, http.StatusNotFound, "unknown_job", "no such command")
+		return
+	}
+	if p.jobs == nil {
+		fail(w, http.StatusServiceUnavailable, "unavailable", "command control is not attached")
+		return
+	}
+	// Stopping ends a process tree, so the wait inside StopJob is what makes
+	// "stopped" mean the processes are gone rather than merely signalled.
+	if err := p.jobs.StopJob(body.ID, "stopped from the panel"); err != nil {
+		fail(w, http.StatusConflict, "not_running", "that command is not running: "+err.Error())
+		return
+	}
+	p.events.Publish("job_stopped", map[string]string{"id": body.ID})
+	util.WriteJSON(w, http.StatusOK, map[string]any{"stopped": true})
+}
+
+// ------------------------------------------------------------------- tasks
+
+func (p *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.URL.Query().Get("workspace_id"))
+	if id == "" {
+		fail(w, http.StatusBadRequest, "bad_request", "workspace_id is required")
+		return
+	}
+	tasks, err := p.store.GetTasks(r.Context(), id)
+	if err != nil {
+		fail(w, http.StatusNotFound, "unknown_workspace", "no such workspace is registered")
+		return
+	}
+	if tasks == nil {
+		tasks = []store.Task{}
+	}
+	util.WriteJSON(w, http.StatusOK, map[string]any{"tasks": tasks})
+}
+
+func (p *Server) handleSetTasks(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		WorkspaceID string       `json:"workspace_id"`
+		Tasks       []store.Task `json:"tasks"`
+	}
+	if !decode(w, r, &body) {
+		return
+	}
+	if body.WorkspaceID == "" {
+		fail(w, http.StatusBadRequest, "bad_request", "workspace_id is required")
+		return
+	}
+	if _, err := p.store.GetWorkspace(r.Context(), body.WorkspaceID); err != nil {
+		fail(w, http.StatusNotFound, "unknown_workspace", "no such workspace is registered")
+		return
+	}
+	// SetTasks validates names, argument vectors and sizes, so a registry that
+	// would make run_task ambiguous or unsafe is refused rather than stored.
+	if err := p.store.SetTasks(r.Context(), body.WorkspaceID, body.Tasks); err != nil {
+		fail(w, http.StatusBadRequest, "bad_task", err.Error())
+		return
+	}
+	// A command that was waiting for the owner under the old registry is no
+	// longer the command that would run, so what was pending is invalidated.
+	if err := p.store.MarkStaleForWorkspaceKey(r.Context(), body.WorkspaceID, store.PermCommand); err != nil {
+		fail(w, http.StatusInternalServerError, "unavailable",
+			"the tasks were saved but pending requests could not be invalidated")
+		return
+	}
+	p.events.Publish("tasks", map[string]string{"workspace_id": body.WorkspaceID})
+	util.WriteJSON(w, http.StatusOK, map[string]any{"saved": true, "count": len(body.Tasks)})
+}

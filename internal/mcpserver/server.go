@@ -36,11 +36,19 @@ type Server struct {
 	// approval was created under. Execution lives in one place, after the
 	// decision, so nothing runs before the owner has seen it.
 	actions map[string]actionFunc
+	// jobs holds the commands this process is running. A command outlives the
+	// tool call that started it, so the registry is what lets command_status
+	// and stop_command find it again.
+	jobs *jobRegistry
 }
 
 // New builds the MCP server and registers tools.
 func New(cfg *config.Config, s *store.Store, p *policy.Engine, version string) *Server {
-	srv := &Server{cfg: cfg, store: s, policy: p, actions: map[string]actionFunc{}}
+	srv := &Server{
+		cfg: cfg, store: s, policy: p,
+		actions: map[string]actionFunc{},
+		jobs:    newJobRegistry(),
+	}
 	srv.mcp = mcp.NewServer(
 		&mcp.Implementation{Name: "cyrene-bridge", Title: "Cyrene Bridge", Version: version},
 		&mcp.ServerOptions{
@@ -83,7 +91,8 @@ func (s *Server) Handler() http.Handler {
 //
 // M1 shipped workspace_status alone so the link could be proven end to end.
 // M2 added the read-only workspace tools. M3 adds the write tools, which run
-// only after the owner has decided on the approval the call created.
+// only after the owner has decided on the approval the call created. M4 adds
+// command execution, whose jobs outlive the call that started them.
 func (s *Server) registerTools() {
 	mcp.AddTool(s.mcp, &mcp.Tool{
 		Name:        "workspace_status",
@@ -98,6 +107,7 @@ func (s *Server) registerTools() {
 	s.registerDeleteTools()
 	s.registerGitTools()
 	s.registerApprovalTools()
+	s.registerCommandTools()
 
 	// The action table is what an approved request is dispatched through. An
 	// action that is not in it cannot be carried out, so a stale or forged
@@ -108,6 +118,8 @@ func (s *Server) registerTools() {
 	s.actions["delete_file"] = runDeleteFile
 	s.actions["restore_file"] = runRestoreFile
 	s.actions["git_exec"] = runGitExec
+	s.actions["run_command"] = runRunCommand
+	s.actions["run_task"] = runRunTask
 }
 
 // emptyInput takes no parameters. It is a struct (not `any`) so the SDK

@@ -427,9 +427,14 @@ async function main() {
   // Every tool must carry the full annotation set: the platform treats a
   // missing annotation as most dangerous (docs/TOOLS.md §1).
   const mutating = new Set(['write_file', 'write_project_files', 'apply_patch',
-    'delete_file', 'restore_file', 'git_exec', 'approval_status']);
-  const destructive = new Set(['delete_file', 'git_exec']);
-  const openWorld = new Set(['git_exec']);
+    'delete_file', 'restore_file', 'git_exec', 'approval_status',
+    'run_command', 'run_task', 'stop_command']);
+  // A command can delete things and reach the network, so both command tools
+  // are destructive and open-world; stop_command ends a process tree, which is
+  // destructive but reaches nothing outside this machine.
+  const destructive = new Set(['delete_file', 'git_exec',
+    'run_command', 'run_task', 'stop_command']);
+  const openWorld = new Set(['git_exec', 'run_command', 'run_task']);
   for (const t of tools) {
     ok(`${t.name} declares readOnlyHint=${!mutating.has(t.name)}`,
       t.annotations?.readOnlyHint === !mutating.has(t.name), JSON.stringify(t.annotations));
@@ -654,10 +659,19 @@ async function main() {
     const badRe = await callTool('search_files', { project: 'selftest', pattern: 'func(' });
     ok('an invalid regex is reported, not thrown', /invalid_pattern/.test(badRe.text), badRe.text.slice(0, 160));
 
-    const other = await panelReq('/api/policies/grant', panelPost({
+    // M4 makes `command` grantable, but it never becomes allow: a command can
+    // do anything the bridge's own user can do, so every one is confirmed on
+    // its own card. Asking for allow is clamped to ask rather than refused.
+    const cmdGrant = await panelReq('/api/policies/grant', panelPost({
       connection_id: connId, workspace_id: 'selftest', permission: 'command', decision: 'allow',
     }));
-    ok('command permission cannot be granted in this build', other.status === 400, `got ${other.status}`);
+    ok('command permission is granted but clamped to ask', cmdGrant.status === 200 &&
+      cmdGrant.json?.decision === 'ask', `status ${cmdGrant.status} decision ${cmdGrant.json?.decision}`);
+    const cmdDeny = await panelReq('/api/policies/grant', panelPost({
+      connection_id: connId, workspace_id: 'selftest', permission: 'command', decision: 'deny',
+    }));
+    ok('command permission can be set back to deny', cmdDeny.status === 200 &&
+      cmdDeny.json?.decision === 'deny', `status ${cmdDeny.status} decision ${cmdDeny.json?.decision}`);
 
     // ------------------------------------------- M3: write and approval
     section('10d. Write tools and approval');

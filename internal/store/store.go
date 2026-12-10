@@ -204,6 +204,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     argv_json     TEXT,
     cwd           TEXT NOT NULL,
     status        TEXT NOT NULL,
+    risk          TEXT,
     exit_code     INTEGER,
     log_path      TEXT NOT NULL,
     started_at    INTEGER NOT NULL,
@@ -239,11 +240,70 @@ func (s *Store) migrate(ctx context.Context) error {
 	if _, err := s.db.ExecContext(ctx, schema); err != nil {
 		return fmt.Errorf("apply schema: %w", err)
 	}
+	// A column added after a table shipped has to be added to databases that
+	// already have the table: CREATE TABLE IF NOT EXISTS leaves an existing
+	// one alone, so a build reading a new column would fail against every
+	// database created before it.
+	if err := s.addMissingColumns(ctx); err != nil {
+		return err
+	}
 	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO _meta (key, value) VALUES ('schema_version', '1')
+		`INSERT INTO _meta (key, value) VALUES ('schema_version', '2')
 		 ON CONFLICT(key) DO UPDATE SET value = excluded.value`)
 	if err != nil {
 		return fmt.Errorf("record schema version: %w", err)
+	}
+	return nil
+}
+
+// addedColumns are the columns introduced after a table first shipped.
+var addedColumns = []struct {
+	table  string
+	column string
+	decl   string
+}{
+	// jobs.risk arrived with M4's command execution: the panel shows a
+	// command's risk level beside it, and the audit trail carries it.
+	{"jobs", "risk", "TEXT"},
+}
+
+// addMissingColumns adds any column that a database created by an older build
+// does not have. It reads the table's own column list rather than inferring
+// from the schema version, so an upgrade works whichever build made the file.
+func (s *Store) addMissingColumns(ctx context.Context) error {
+	for _, c := range addedColumns {
+		rows, err := s.db.QueryContext(ctx, fmt.Sprintf("PRAGMA table_info(%s)", c.table))
+		if err != nil {
+			return fmt.Errorf("read %s columns: %w", c.table, err)
+		}
+		found := false
+		for rows.Next() {
+			var cid int
+			var name, typ string
+			var notNull, pk int
+			var dflt any
+			if err := rows.Scan(&cid, &name, &typ, &notNull, &dflt, &pk); err != nil {
+				rows.Close()
+				return fmt.Errorf("read %s columns: %w", c.table, err)
+			}
+			if name == c.column {
+				found = true
+			}
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return fmt.Errorf("read %s columns: %w", c.table, err)
+		}
+		rows.Close()
+		if found {
+			continue
+		}
+		// The table and column names come from the fixed list above, never
+		// from a caller, so this interpolation cannot carry SQL.
+		stmt := fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", c.table, c.column, c.decl)
+		if _, err := s.db.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("add %s.%s: %w", c.table, c.column, err)
+		}
 	}
 	return nil
 }

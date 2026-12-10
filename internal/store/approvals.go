@@ -330,6 +330,20 @@ func (s *Store) MarkStaleForWorkspace(ctx context.Context, connectionID, workspa
 	return err
 }
 
+// MarkStaleForWorkspaceKey invalidates every request of one workspace that
+// waits on one permission key, across all connections.
+//
+// It exists for a change that is not per connection: re-registering a task
+// changes what run_task would run for every connection, so a request approved
+// against the old registry must not run against the new one.
+func (s *Store) MarkStaleForWorkspaceKey(ctx context.Context, workspaceID, permKey string) error {
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE approvals SET status = ?, decided_at = ?
+		WHERE workspace_id = ? AND permission_key = ? AND status IN (?, ?)`,
+		ApprovalStale, now(), workspaceID, permKey, staleStatuses[0], staleStatuses[1])
+	return err
+}
+
 // MarkStaleForConnection invalidates every request of a connection.
 // Revoking the connection has to stop what it was waiting to do.
 func (s *Store) MarkStaleForConnection(ctx context.Context, connectionID string) error {

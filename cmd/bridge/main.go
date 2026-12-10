@@ -54,6 +54,15 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	// A job the previous run left "running" can never complete: its process
+	// tree went with that process. Marking them lost here keeps the panel
+	// from showing a command as live when nothing is running, and keeps
+	// command_status from reporting output that will never arrive.
+	if n, err := st.MarkOrphanedJobsLost(ctx); err != nil {
+		return fmt.Errorf("recover orphaned jobs: %w", err)
+	} else if n > 0 {
+		slog.Warn("jobs from a previous run were marked lost", "count", n)
+	}
 	defer st.Close()
 
 	engine := policy.New(st)
@@ -68,6 +77,8 @@ func run() error {
 	// approval card appears as soon as the request is created rather than at
 	// the next poll.
 	mcpSrv.SetPublisher(panelSrv.Events())
+	// The panel's stop button ends a process tree, which the tool layer owns.
+	panelSrv.SetJobControl(mcpSrv)
 
 	mux := http.NewServeMux()
 
@@ -184,6 +195,11 @@ func run() error {
 	// hold shutdown open until the timeout and make the process exit non-zero.
 	panelSrv.Events().Close()
 
+	// Every command the bridge started is ended before the process exits. A
+	// background build must not be left running against a bridge that is no
+	// longer there to report it, and on Windows closing the job object is
+	// what reaches the grandchildren.
+	mcpSrv.Close()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := srv.Shutdown(shutdownCtx); err != nil {

@@ -442,6 +442,8 @@ func TestEveryToolIsAnnotated(t *testing.T) {
 		"delete_file", "list_trash", "restore_file",
 		"git_status", "git_diff", "git_log", "git_exec",
 		"approval_status",
+		// M4
+		"run_command", "run_task", "command_status", "stop_command",
 	}
 	// The tools that change something, and the ones that do not.
 	// approval_status is in the first group because a request the owner
@@ -450,9 +452,18 @@ func TestEveryToolIsAnnotated(t *testing.T) {
 		"write_file": true, "write_project_files": true, "apply_patch": true,
 		"delete_file": true, "restore_file": true, "git_exec": true,
 		"approval_status": true,
+		"run_command":     true, "run_task": true, "stop_command": true,
 	}
-	destructive := map[string]bool{"delete_file": true, "git_exec": true}
-	openWorld := map[string]bool{"git_exec": true}
+	// A command can delete things and reach the network, so both command
+	// tools are destructive and open-world; stop_command ends a process tree,
+	// which is destructive but reaches nothing outside this machine.
+	destructive := map[string]bool{
+		"delete_file": true, "git_exec": true,
+		"run_command": true, "run_task": true, "stop_command": true,
+	}
+	openWorld := map[string]bool{
+		"git_exec": true, "run_command": true, "run_task": true,
+	}
 
 	got := map[string]bool{}
 	for _, tool := range res.Tools {

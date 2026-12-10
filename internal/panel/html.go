@@ -118,6 +118,25 @@ details summary{cursor:pointer;color:var(--muted);font-size:.85rem;margin-top:.4
 </div>
 <div id="audit"></div>
 </section>
+
+<section>
+<h2>运行中的命令 <span id="jobCount" class="pill">0</span></h2>
+<div id="jobs"></div>
+<pre id="jobLog" class="diff" hidden></pre>
+</section>
+
+<section>
+<h2>已登记任务</h2>
+<p class="muted">任务让模型按名字运行你登记的命令，参数由你写死，不需要它拼命令行。</p>
+<div id="tasks"></div>
+<div class="row" style="margin-top:.6rem">
+<select id="taskWs"></select>
+<input id="taskName" placeholder="任务名，如 test" size="14" autocomplete="off">
+<input id="taskArgv" placeholder="参数，用空格分隔，如 go test ./..." size="34" autocomplete="off">
+<input id="taskDesc" placeholder="说明（可选）" size="20" autocomplete="off">
+<button id="btnAddTask">添加</button>
+</div>
+</section>
 </div>
 </main>
 <div id="toast"></div>
@@ -176,13 +195,16 @@ function render(){
   const cs = status.connections || [];
   if (!cs.length) { $('connections').innerHTML = '<div class="empty">还没有连接。</div>'; }
   else {
-    // M3 opens write, delete and push alongside read. push never becomes
-    // allow, so its select offers only deny and ask.
+    // command is grantable but never becomes allow: a command can do anything
+    // the bridge's own user can do, so every one is confirmed on its own card.
+    // push is the same for a different reason: it cannot be undone from the
+    // working tree. Both selects offer only deny and ask.
     const perms = [
       { key: 'read', label: 'read', opts: ['deny', 'ask', 'allow'] },
       { key: 'write', label: 'write', opts: ['deny', 'ask', 'allow'] },
       { key: 'delete', label: 'delete', opts: ['deny', 'ask', 'allow'] },
       { key: 'push', label: 'push', opts: ['deny', 'ask'] },
+      { key: 'command', label: 'command', opts: ['deny', 'ask'] },
     ];
     $('connections').innerHTML = cs.map(c => {
       const pol = (status.policies && status.policies[c.id]) || [];
@@ -200,7 +222,7 @@ function render(){
       return '<div style="margin-bottom:1rem"><div class="row" style="margin-bottom:.4rem"><code>' + esc(c.id) +
         '</code><button class="danger" data-revoke-conn="' + esc(c.id) + '">断开连接</button></div>' +
         '<table><tr><th>工作区</th>' + perms.map(p => '<th>' + p.label + '</th>').join('') +
-        '<th>授权信息</th></tr>' + (rows || '<tr><td colspan="6" class="empty">先登记工作区</td></tr>') + '</table></div>';
+        '<th>授权信息</th></tr>' + (rows || '<tr><td colspan="' + (perms.length + 2) + '" class="empty">先登记工作区</td></tr>') + '</table></div>';
     }).join('');
   }
 }
@@ -283,6 +305,104 @@ $('btnFilterClear').onclick = () => {
   refreshAudit();
 };
 
+// Running commands. A job that is still running can be stopped from here; the
+// stop waits for the whole process tree to be gone before it answers.
+async function refreshJobs(){
+  try {
+    const d = await api('/api/jobs');
+    const list = d.jobs || [];
+    const running = list.filter(j => j.status === 'running');
+    $('jobCount').textContent = String(running.length);
+    $('jobs').innerHTML = list.length ? '<table><tr><th>开始</th><th>连接</th><th>工作区</th><th>命令</th>' +
+      '<th>状态</th><th>退出码</th><th></th></tr>' + list.slice(0, 30).map(j => {
+        const live = j.status === 'running';
+        const pill = live ? 'warn' : (j.status === 'exited' && j.exit_code === 0 ? 'ok' : 'bad');
+        return '<tr><td>' + fmtTime(j.started_at) + '</td><td><code>' +
+          esc((j.connection_id || '').slice(0, 12)) + '</code></td><td><code>' + esc(j.workspace_id) + '</code></td><td><code>' +
+          esc(j.command) + '</code></td><td><span class="pill ' + pill + '">' + esc(j.status) + '</span></td><td>' +
+          (j.exit_code === null || j.exit_code === undefined ? '' : esc(String(j.exit_code))) + '</td><td>' +
+          '<button data-job-log="' + esc(j.id) + '">日志</button>' +
+          (live ? ' <button class="danger" data-job-stop="' + esc(j.id) + '">停止</button>' : '') +
+          '</td></tr>';
+      }).join('') + '</table>'
+      : '<div class="empty">还没有运行过命令。</div>';
+  } catch (e) {}
+}
+
+// The log view shows the end of both streams, so a long build's output is
+// readable without loading all of it.
+async function showJobLog(id){
+  try {
+    const d = await api('/api/jobs/log?id=' + encodeURIComponent(id));
+    const parts = [];
+    if (d.stdout) parts.push('--- stdout ---\n' + d.stdout);
+    if (d.stderr) parts.push('--- stderr ---\n' + d.stderr);
+    if (d.truncated) parts.push('（输出已截断，只显示末尾）');
+    const el = $('jobLog');
+    el.textContent = parts.length ? parts.join('\n\n') : '（没有输出）';
+    el.hidden = false;
+  } catch (e) {}
+}
+
+// Registered tasks. The argv is the whole point: the model runs the command
+// the owner wrote, not one it composed.
+let taskCache = {};
+async function refreshTasks(){
+  try {
+    const ws = (status && status.workspaces) || [];
+    const sel = $('taskWs');
+    if (sel.options.length !== ws.length) {
+      sel.innerHTML = ws.map(w => '<option value="' + esc(w.id) + '">' + esc(w.id) + '</option>').join('');
+    }
+    const cur = sel.value || (ws[0] && ws[0].id);
+    if (!cur) { $('tasks').innerHTML = '<div class="empty">先登记工作区。</div>'; return; }
+    const d = await api('/api/tasks?workspace_id=' + encodeURIComponent(cur));
+    const list = d.tasks || [];
+    taskCache[cur] = list;
+    $('tasks').innerHTML = list.length ? '<table><tr><th>名字</th><th>命令</th><th>说明</th><th></th></tr>' +
+      list.map(t => '<tr><td><code>' + esc(t.name) + '</code></td><td><code>' + esc((t.argv || []).join(' ')) +
+        '</code></td><td>' + esc(t.description || '') + '</td><td><button class="danger" data-task-del="' +
+        esc(t.name) + '" data-task-ws="' + esc(cur) + '">删除</button></td></tr>').join('') + '</table>'
+      : '<div class="empty">这个工作区还没有登记任务。</div>';
+  } catch (e) {}
+}
+
+// An argv field is split on whitespace, with quotes keeping a group together,
+// so an argument containing a space can be written without a real parser.
+function splitArgv(text){
+  const out = [];
+  let cur = '', quote = null;
+  for (const ch of text.trim()) {
+    if (quote) {
+      if (ch === quote) quote = null; else cur += ch;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (/\s/.test(ch)) {
+      if (cur) { out.push(cur); cur = ''; }
+    } else cur += ch;
+  }
+  if (cur) out.push(cur);
+  return out;
+}
+
+$('btnAddTask').onclick = async () => {
+  const ws = $('taskWs').value;
+  const name = $('taskName').value.trim();
+  const argv = splitArgv($('taskArgv').value);
+  if (!ws) { toast('先登记工作区'); return; }
+  if (!name) { toast('任务名不能为空'); return; }
+  if (!argv.length) { toast('命令不能为空'); return; }
+  const list = (taskCache[ws] || []).filter(t => t.name !== name);
+  list.push({name, argv, description: $('taskDesc').value.trim()});
+  try {
+    await api('/api/tasks', {workspace_id: ws, tasks: list});
+    $('taskName').value = ''; $('taskArgv').value = ''; $('taskDesc').value = '';
+    toast('已保存');
+    await refreshTasks();
+  } catch (e) {}
+};
+$('taskWs').onchange = () => refreshTasks();
+
 $('btnOpen').onclick = async () => { await api('/api/pairing/open', {}); await refresh(); };
 $('btnClose').onclick = async () => { await api('/api/pairing/close', {}); await refresh(); };
 $('btnApprove').onclick = async () => {
@@ -320,6 +440,22 @@ document.addEventListener('click', async (ev) => {
     await refresh();
     await refreshAudit();
   }
+  if (t.dataset && t.dataset.jobStop) {
+    // Stopping ends a process tree; the endpoint returns once it is gone, so
+    // the list is refreshed after rather than optimistically.
+    t.disabled = true;
+    try { await api('/api/jobs/stop', {id: t.dataset.jobStop}); toast('已停止'); }
+    catch (e) { t.disabled = false; }
+    await refreshJobs();
+  }
+  if (t.dataset && t.dataset.jobLog) { await showJobLog(t.dataset.jobLog); }
+  if (t.dataset && t.dataset.taskDel) {
+    const ws = t.dataset.taskWs;
+    const list = (taskCache[ws] || []).filter(x => x.name !== t.dataset.taskDel);
+    try { await api('/api/tasks', {workspace_id: ws, tasks: list}); toast('已删除'); }
+    catch (e) {}
+    await refreshTasks();
+  }
 });
 document.addEventListener('change', async (ev) => {
   const t = ev.target;
@@ -346,13 +482,17 @@ function connectEvents(){
   for (const name of ['approval','approval_decided']) {
     es.addEventListener(name, () => { refreshApprovals(); refreshAudit(); });
   }
+  // A command that starts, ends or is stopped changes the job list.
+  for (const name of ['job_finished','job_stopped','tasks']) {
+    es.addEventListener(name, () => { refreshJobs(); refreshTasks(); refreshAudit(); });
+  }
 }
 
 $('btnLogin').onclick = async () => {
   try {
     await api('/api/login', {password: $('password').value});
     $('password').value = '';
-    showApp(); await refresh(); await refreshAudit(); await refreshApprovals(); connectEvents();
+    showApp(); await refresh(); await refreshAudit(); await refreshApprovals(); await refreshJobs(); await refreshTasks(); connectEvents();
   } catch (e) { /* the toast already reported it */ }
 };
 $('password').addEventListener('keydown', (ev) => { if (ev.key === 'Enter') $('btnLogin').click(); });
@@ -364,7 +504,7 @@ $('btnLogout').onclick = async () => {
 
 setInterval(() => { if (!$('app').hidden) refresh(); }, 5000);
 (async () => {
-  try { await refresh(); await refreshAudit(); showApp(); connectEvents(); }
+  try { await refresh(); await refreshAudit(); await refreshJobs(); showApp(); connectEvents(); }
   catch (e) { showLogin(); }
 })();
 </script>
