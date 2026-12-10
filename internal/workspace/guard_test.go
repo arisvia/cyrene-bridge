@@ -224,8 +224,9 @@ func TestResolveFollowsSymlinksOutOfTheWorkspace(t *testing.T) {
 	}
 }
 
-// The returned path must be the resolved one, so the check and the subsequent
-// read name the same inode.
+// The returned path must be the resolved one, so a read goes to the file the
+// check approved rather than to whatever the caller's spelling resolves to.
+// (It does not make the two operations atomic — see the note on Resolve.)
 func TestResolveReturnsTheResolvedPath(t *testing.T) {
 	root := newFixture(t)
 	g := newGuard(t, root, "")

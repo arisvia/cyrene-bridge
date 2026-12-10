@@ -12,14 +12,20 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 	"unicode/utf8"
 )
 
 // Limits. Each one exists because the result travels back through the model's
 // context window and then through Cloudflare, which times out at 125 seconds.
 const (
-	// maxFileBytes is the largest file read_file will load whole.
+	// maxFileBytes is the largest file read_file will load whole. A line range
+	// is streamed instead and is not subject to this limit.
 	maxFileBytes = 256 << 10 // 256 KiB
+	// maxRangeLines caps one read_file call that names a line range, so an
+	// unbounded range cannot load a whole log into the context window. The
+	// result reports the end_line it reached, which is where to continue.
+	maxRangeLines = 2000
 	// maxBatchFiles caps read_project_files.
 	maxBatchFiles = 20
 	// maxImageBytes caps read_image.
@@ -31,9 +37,9 @@ const (
 	// maxSearchFileBytes skips files larger than this during a search: a
 	// minified bundle or a lockfile would otherwise dominate the walk.
 	maxSearchFileBytes = 2 << 20 // 2 MiB
-	// maxLineBytes is the longest line a search will scan. Anything longer is
-	// almost certainly not source, and scanning it would stall the walk.
-	maxLineBytes = 4096
+	// maxLineBytes is the longest line a scan will handle. Anything longer is
+	// almost certainly not source, and the scanner would stall on it.
+	maxLineBytes = 1 << 20 // 1 MiB
 )
 
 // skippedDirNames are directories list_directory and search_files never
@@ -90,9 +96,27 @@ type dirListing struct {
 	Skipped []string `json:"skipped_dirs,omitempty"`
 }
 
+// maxTotalEntries caps the whole listing, not just one directory.
+//
+// maxDirEntries alone is per directory, so a wide tree at depth 3 could
+// materialise on the order of 500^4 entries — a multi-megabyte response from a
+// single call. This budget is shared across the recursion, so the depth is
+// paid for out of one allowance rather than multiplied at every level.
+const maxTotalEntries = 2000
+
+// newBudget returns the entry allowance one list_directory call starts with.
+func newBudget() *int {
+	b := maxTotalEntries
+	return &b
+}
+
 // listDir reads one directory. It never follows a symlink out of the
 // workspace: a link is reported as a link.
-func listDir(dir string, rel string, depth int) (dirListing, error) {
+//
+// budget is the number of entries the whole call may still emit; it is threaded
+// through the recursion so the cap applies to the response rather than to each
+// directory in isolation.
+func listDir(dir string, rel string, depth int, budget *int) (dirListing, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return dirListing{}, err
@@ -106,9 +130,15 @@ func listDir(dir string, rel string, depth int) (dirListing, error) {
 			out.Total = len(entries)
 			break
 		}
+		if *budget <= 0 {
+			out.Truncated = true
+			out.Total = len(entries)
+			break
+		}
 		name := e.Name()
 		full := filepath.Join(dir, name)
 		item := dirEntry{Name: name}
+		*budget--
 
 		switch {
 		case e.Type()&os.ModeSymlink != 0:
@@ -120,10 +150,13 @@ func listDir(dir string, rel string, depth int) (dirListing, error) {
 			item.Kind = "dir"
 			if skippedDirNames[strings.ToLower(name)] {
 				skipped[name] = true
-			} else if depth > 0 {
-				child, err := listDir(full, filepath.Join(rel, name), depth-1)
+			} else if depth > 0 && *budget > 0 {
+				child, err := listDir(full, filepath.Join(rel, name), depth-1, budget)
 				if err == nil {
 					item.Children = child.Entries
+					if child.Truncated {
+						out.Truncated = true
+					}
 				}
 			}
 		case e.Type().IsRegular():
@@ -186,20 +219,36 @@ func isBinary(head []byte) bool {
 }
 
 type fileContent struct {
-	Path      string `json:"path"`
-	Size      int64  `json:"size"`
-	Lines     int    `json:"lines"`
-	StartLine int    `json:"start_line,omitempty"`
-	EndLine   int    `json:"end_line,omitempty"`
-	Truncated bool   `json:"truncated,omitempty"`
+	Path string `json:"path"`
+	Size int64  `json:"size"`
+	// Lines is the file's total line count, and is only known when the whole
+	// file was read. A streamed range stops as soon as it has what was asked
+	// for, so it cannot report a total without reading the rest of the file.
+	Lines     int `json:"lines,omitempty"`
+	StartLine int `json:"start_line,omitempty"`
+	EndLine   int `json:"end_line,omitempty"`
+	// HasMore says whether more of the file follows end_line. It is what lets
+	// the model page through a large log: read from end_line + 1 while it is
+	// true.
+	HasMore bool `json:"has_more,omitempty"`
+	// Truncated says the scan stopped early, at a line longer than the scanner
+	// buffer, so the range is incomplete.
+	Truncated bool `json:"truncated,omitempty"`
 	// Content carries line numbers so the model can quote a position without a
 	// second call to find it.
 	Content string `json:"content"`
 }
 
-// readTextFile loads a file, optionally a line range. The whole file is read
-// when no range is given; a range is taken from the loaded text, so a caller
-// cannot use it to read past the size limit.
+// readTextFile reads a file, or a line range of it.
+//
+// A line range is read by streaming: the file is scanned line by line and only
+// the requested lines are kept, so a 3 MB log can be read 200 lines at a time
+// without ever loading the whole thing. That is the difference between a
+// usable tool for log analysis and a refusal that no argument can get past.
+//
+// Reading the whole file (no range) is still capped at maxFileBytes, because
+// the whole content has to fit in the model's context window; the refusal
+// then says how to read it in pieces instead.
 func readTextFile(path, rel string, startLine, endLine int) (fileContent, error) {
 	info, err := os.Stat(path)
 	if err != nil {
@@ -208,53 +257,145 @@ func readTextFile(path, rel string, startLine, endLine int) (fileContent, error)
 	if !info.Mode().IsRegular() {
 		return fileContent{}, fmt.Errorf("not a regular file")
 	}
-	if info.Size() > maxFileBytes {
-		return fileContent{}, fmt.Errorf("file is %d bytes; the limit is %d. Read a subdirectory or ask the owner to split it",
-			info.Size(), maxFileBytes)
-	}
 
+	if startLine <= 0 && endLine <= 0 {
+		return readWholeFile(path, rel, info)
+	}
+	return readLineRange(path, rel, info, startLine, endLine)
+}
+
+// readWholeFile loads a file whole, up to maxFileBytes.
+func readWholeFile(path, rel string, info os.FileInfo) (fileContent, error) {
+	if info.Size() > maxFileBytes {
+		return fileContent{}, &tooLargeError{size: info.Size(), limit: maxFileBytes}
+	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return fileContent{}, err
 	}
 	if isBinary(raw) {
-		return fileContent{}, errors.New("file is binary; read_image handles images, and other binaries have no text form")
+		return fileContent{}, errBinaryFile
 	}
+	lines := splitLines(string(raw))
+	return fileContent{
+		Path: rel, Size: info.Size(), Lines: len(lines),
+		Content: numberLines(lines, 1),
+	}, nil
+}
 
-	// Normalise line endings so line numbers match what an editor shows.
-	text := strings.ReplaceAll(string(raw), "\r\n", "\n")
-	lines := strings.Split(text, "\n")
-	// A trailing newline produces an empty final element that is not a line.
-	if n := len(lines); n > 0 && lines[n-1] == "" {
-		lines = lines[:n-1]
-	}
-	total := len(lines)
-
-	if startLine <= 0 && endLine <= 0 {
-		return fileContent{
-			Path: rel, Size: info.Size(), Lines: total,
-			Content: numberLines(lines, 1),
-		}, nil
-	}
-
+// readLineRange streams the file and returns only the requested lines.
+//
+// The line count is only known once the scan reaches the end, so a range that
+// runs past the file is reported as "past the end" rather than silently
+// truncated. A caller that wants to page forward reads the returned end_line
+// and continues from there.
+func readLineRange(path, rel string, info os.FileInfo, startLine, endLine int) (fileContent, error) {
 	if startLine <= 0 {
 		startLine = 1
 	}
-	if endLine <= 0 || endLine > total {
-		endLine = total
-	}
-	if startLine > total {
-		return fileContent{}, fmt.Errorf("start_line %d is past the end of the file (%d lines)", startLine, total)
-	}
-	if endLine < startLine {
+	if endLine > 0 && endLine < startLine {
 		return fileContent{}, fmt.Errorf("end_line %d is before start_line %d", endLine, startLine)
 	}
-	return fileContent{
-		Path: rel, Size: info.Size(), Lines: total,
-		StartLine: startLine, EndLine: endLine,
-		Content: numberLines(lines[startLine-1:endLine], startLine),
-	}, nil
+	// An unbounded or oversized range would still load too much into the
+	// model's context, so cap it. The result reports the end_line it actually
+	// reached, which is where the next call should start.
+	if endLine <= 0 || endLine-startLine+1 > maxRangeLines {
+		endLine = startLine + maxRangeLines - 1
+	}
+
+	f, err := os.Open(path)
+	if err != nil {
+		return fileContent{}, err
+	}
+	defer f.Close()
+
+	// Sniff the head before scanning, so a binary file is refused rather than
+	// returning whatever happens to be on its first lines.
+	head := make([]byte, 512)
+	n, _ := io.ReadFull(f, head)
+	if isBinary(head[:n]) {
+		return fileContent{}, errBinaryFile
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return fileContent{}, err
+	}
+
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 0, 64<<10), maxLineBytes)
+
+	var kept []string
+	lineNo := 0
+	// A single line longer than the scanner buffer stops it, which would
+	// otherwise look like the end of the file.
+	var scanErr error
+	stoppedAtRange := false
+	for sc.Scan() {
+		lineNo++
+		if lineNo < startLine {
+			continue
+		}
+		if lineNo > endLine {
+			stoppedAtRange = true
+			break
+		}
+		kept = append(kept, strings.TrimSuffix(sc.Text(), "\r"))
+	}
+	if err := sc.Err(); err != nil {
+		scanErr = err
+	}
+
+	if len(kept) == 0 {
+		if scanErr != nil {
+			return fileContent{}, fmt.Errorf("the file could not be scanned: %w", scanErr)
+		}
+		if lineNo == 0 {
+			// An empty file: nothing to read, and saying so is more useful than
+			// an error.
+			return fileContent{Path: rel, Size: info.Size(), StartLine: startLine, EndLine: startLine}, nil
+		}
+		return fileContent{}, fmt.Errorf("start_line %d is past the end of the file (%d lines scanned)", startLine, lineNo)
+	}
+
+	last := startLine + len(kept) - 1
+	out := fileContent{
+		Path: rel, Size: info.Size(),
+		StartLine: startLine, EndLine: last,
+		Content: numberLines(kept, startLine),
+		// The loop stopped because the range was full, not because the file
+		// ended, so more follows. That is the signal to page forward from
+		// end_line + 1.
+		HasMore: stoppedAtRange,
+		// A line longer than the buffer ended the scan before the range did.
+		Truncated: scanErr != nil,
+	}
+	return out, nil
 }
+
+// splitLines normalises CRLF and drops the empty element a trailing newline
+// produces, so line numbers match what an editor shows.
+func splitLines(text string) []string {
+	lines := strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n")
+	if n := len(lines); n > 0 && lines[n-1] == "" {
+		lines = lines[:n-1]
+	}
+	return lines
+}
+
+// tooLargeError reports a file that is too big to read whole, and says what to
+// do instead.
+func (e *tooLargeError) Error() string {
+	return fmt.Sprintf("file is %d bytes; the whole-file limit is %d. "+
+		"Call read_file again with start_line and end_line to read it in pieces "+
+		"(a range of up to %d lines at a time), or use search_files to find the lines you need",
+		e.size, e.limit, maxRangeLines)
+}
+
+type tooLargeError struct {
+	size  int64
+	limit int64
+}
+
+var errBinaryFile = errors.New("file is binary; read_image handles images, and other binaries have no text form")
 
 // numberLines prefixes each line with its number, right-aligned so the gutter
 // stays readable.
@@ -362,16 +503,39 @@ type searchResult struct {
 	// absence of the pattern.
 	FilesScanned int `json:"files_scanned"`
 	FilesSkipped int `json:"files_skipped,omitempty"`
+	// TimedOut says the walk stopped at the time budget rather than at the end
+	// of the tree, so an empty result means "not finished", not "not there".
+	TimedOut bool `json:"timed_out,omitempty"`
+	// Scanned is the subtree that was searched, relative to the workspace.
+	Scanned string `json:"scanned"`
 }
+
+// searchOptions carries what a search needs beyond the pattern.
+type searchOptions struct {
+	// includeIgnored walks dependency and build directories too. The default
+	// is to skip them, because walking node_modules on a real repository turns
+	// a 150 ms search into 14 seconds — but a log directory is exactly where a
+	// question is sometimes aimed, so the caller has to be able to say so.
+	includeIgnored bool
+	// deadline bounds the walk. Reaching it ends the search with what has been
+	// found so far rather than running into Cloudflare's 125 second read
+	// timeout with nothing to show.
+	deadline time.Time
+}
+
+// searchBudget is how long one search may walk before it returns what it has.
+// The foreground budget for a tool call is 45 seconds; this leaves room for
+// the response to be written and read.
+const searchBudget = 10 * time.Second
 
 // searchFiles walks root looking for pattern. The walk never leaves the
 // workspace: symlinked directories are not followed, so a link cannot be used
 // to pull in a tree outside.
-func searchFiles(root, rel string, re *regexp.Regexp, glob string, limit int) (searchResult, error) {
+func searchFiles(root, rel string, re *regexp.Regexp, glob string, limit int, opts searchOptions) (searchResult, error) {
 	if limit <= 0 || limit > maxSearchResults {
 		limit = maxSearchResults
 	}
-	out := searchResult{Pattern: re.String(), Hits: []searchHit{}}
+	out := searchResult{Pattern: re.String(), Hits: []searchHit{}, Scanned: rel}
 	if glob != "" && !isGlobSafe(glob) {
 		return out, errors.New("glob must not contain a path separator or a parent reference")
 	}
@@ -381,8 +545,15 @@ func searchFiles(root, rel string, re *regexp.Regexp, glob string, limit int) (s
 			// An unreadable directory must not abort the whole search.
 			return nil
 		}
+		if !opts.deadline.IsZero() && time.Now().After(opts.deadline) {
+			out.TimedOut = true
+			return filepath.SkipAll
+		}
 		if d.IsDir() {
-			if path != root && skippedDirNames[strings.ToLower(d.Name())] {
+			// A skipped directory is only skipped when the caller has not asked
+			// for everything. An explicitly requested subtree is never pruned,
+			// which is what makes searching a log directory possible.
+			if path != root && !opts.includeIgnored && skippedDirNames[strings.ToLower(d.Name())] {
 				return filepath.SkipDir
 			}
 			return nil

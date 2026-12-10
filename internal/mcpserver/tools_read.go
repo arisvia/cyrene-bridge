@@ -2,12 +2,15 @@ package mcpserver
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/arisvia/cyrene-bridge/internal/policy"
 	"github.com/arisvia/cyrene-bridge/internal/store"
@@ -91,8 +94,11 @@ func toolError(tool string, err error) *mcp.CallToolResult {
 			"next_step": "Call list_directory on the parent to see the names that do exist.",
 		}, true)
 	default:
+		// An unexpected error may be a *fs.PathError, which carries the
+		// absolute path. The sentinel cases above are already safe; this one
+		// is not, so it goes through the same redaction as a batch entry.
 		return jsonResult(map[string]any{
-			"status": "error", "tool": tool, "message": msg,
+			"status": "error", "tool": tool, "message": safeErrorText(err),
 			"next_step": "Check the arguments and try once more; if it keeps failing, tell the user what this message says.",
 		}, true)
 	}
@@ -109,6 +115,43 @@ func relTo(root, path string) string {
 		return "."
 	}
 	return filepath.ToSlash(rel)
+}
+
+// safeErrorText renders an error for the model without the absolute paths and
+// OS errno strings that a *fs.PathError carries.
+//
+// The sentinel errors from the guard already describe the situation in
+// workspace-relative terms, so they are passed through. Anything else — the
+// "open C:\Users\me\project\secret.txt: Access is denied" shape — is replaced
+// by a statement of what went wrong, because a failing entry in a batch must
+// not hand out the absolute layout of the machine alongside the other files'
+// contents.
+func safeErrorText(err error) string {
+	switch {
+	case errors.Is(err, workspace.ErrInvalidPath),
+		errors.Is(err, workspace.ErrNotFound),
+		errors.Is(err, workspace.ErrOutsideWorkspace),
+		errors.Is(err, workspace.ErrProtectedPath):
+		return err.Error()
+	case errors.Is(err, errBinaryFile):
+		return "the file is binary; read_image handles images, and other binaries have no text form"
+	case errors.Is(err, os.ErrNotExist):
+		return "the file does not exist"
+	case errors.Is(err, os.ErrPermission):
+		return "the file could not be opened: permission denied"
+	}
+	var tooLarge *tooLargeError
+	if errors.As(err, &tooLarge) {
+		// The size and the limit are useful and carry no path.
+		return tooLarge.Error()
+	}
+	var pathErr *fs.PathError
+	if errors.As(err, &pathErr) {
+		return "the file could not be read (" + pathErr.Err.Error() + ")"
+	}
+	// An unexpected error: say what kind it is without its text, which may
+	// name a path.
+	return "the file could not be read"
 }
 
 // ------------------------------------------------------------------- tools
@@ -128,8 +171,9 @@ func (s *Server) registerReadTools() {
 		Title: "Search files",
 		Description: "Search the text of files in a workspace with a regular expression, and return each match with its path, line number and the matching line. " +
 			"Use it to find where something is defined or referenced before reading whole files. " +
-			"Set glob to restrict the search to one kind of file, for example \"*.go\". " +
-			"Binary files and dependency directories are skipped, and the result says how many files were scanned. Nothing is modified.",
+			"Set path to search only one directory, and glob to restrict to one kind of file, for example \"*.go\". " +
+			"Dependency, build and cache directories such as .cache and node_modules are skipped by default; set include_ignored to true to search them too, which is what you need for logs written there. " +
+			"Binary files are skipped, the result says how many files were scanned, and a search that runs out of time says so rather than reporting an absence. Nothing is modified.",
 		Annotations: readOnlyAnnotations("Search files"),
 	}, s.handleSearchFiles)
 
@@ -137,7 +181,8 @@ func (s *Server) registerReadTools() {
 		Name:  "read_file",
 		Title: "Read file",
 		Description: "Read a text file from a workspace and return it with line numbers. " +
-			"Pass start_line and end_line to read part of a large file. " +
+			"Pass start_line and end_line to read part of a file; a range is streamed, so a file far larger than the whole-file limit can still be read a few thousand lines at a time. " +
+			"Keep reading from end_line + 1 while the result says has_more. " +
 			"Binary files are refused; use read_image for images. Nothing is modified.",
 		Annotations: readOnlyAnnotations("Read file"),
 	}, s.handleReadFile)
@@ -220,7 +265,7 @@ func (s *Server) handleListDirectory(ctx context.Context, req *mcp.CallToolReque
 	if depth > 3 {
 		depth = 3
 	}
-	listing, err := listDir(dir, relTo(g.Root(), dir), depth)
+	listing, err := listDir(dir, relTo(g.Root(), dir), depth, newBudget())
 	if err != nil {
 		s.audit(ctx, connID, in.Project, tool, "path="+in.Path, "error")
 		return toolError(tool, fmt.Errorf("directory could not be read: %w", err)), nil, nil
@@ -232,8 +277,13 @@ func (s *Server) handleListDirectory(ctx context.Context, req *mcp.CallToolReque
 type searchInput struct {
 	Project    string `json:"project" jsonschema:"the workspace name from workspace_status"`
 	Pattern    string `json:"pattern" jsonschema:"a Go regular expression to look for in file contents"`
+	Path       string `json:"path,omitempty" jsonschema:"restrict the search to this directory, relative to the workspace root; omit to search the whole workspace"`
 	Glob       string `json:"glob,omitempty" jsonschema:"restrict to file names matching this pattern, for example *.go; a single segment only"`
 	MaxResults int    `json:"max_results,omitempty" jsonschema:"maximum matches to return; defaults to 200, which is also the ceiling"`
+	// IncludeIgnored is what makes a log directory searchable. Without it the
+	// walk prunes .cache, node_modules and friends, which is right for finding
+	// code and wrong for reading logs that were written there on purpose.
+	IncludeIgnored bool `json:"include_ignored,omitempty" jsonschema:"also search dependency, build and cache directories such as .cache and node_modules, which are skipped by default; use this to search logs written there"`
 }
 
 func (s *Server) handleSearchFiles(ctx context.Context, req *mcp.CallToolRequest, in searchInput) (*mcp.CallToolResult, any, error) {
@@ -245,22 +295,44 @@ func (s *Server) handleSearchFiles(ctx context.Context, req *mcp.CallToolRequest
 		return toolError(tool, err), nil, nil
 	}
 	if strings.TrimSpace(in.Pattern) == "" {
+		s.audit(ctx, connID, in.Project, tool, "pattern=<empty>", "rejected")
 		return toolError(tool, errors.New("pattern is required")), nil, nil
 	}
 	re, err := regexp.Compile(in.Pattern)
 	if err != nil {
 		// The model wrote an invalid expression; say so plainly instead of
 		// letting it retry the same string.
+		s.audit(ctx, connID, in.Project, tool, "pattern=<invalid>", "rejected")
 		return toolResultInvalidRegex(tool, in.Pattern, err), nil, nil
 	}
 
-	res, err := searchFiles(g.Root(), ".", re, in.Glob, in.MaxResults)
+	root := g.Root()
+	scanned := "."
+	if p := strings.TrimSpace(in.Path); p != "" && p != "." {
+		resolved, err := g.Resolve(p)
+		if err != nil {
+			s.audit(ctx, connID, in.Project, tool, "path="+p, "error")
+			return toolError(tool, err), nil, nil
+		}
+		info, err := os.Stat(resolved)
+		if err != nil || !info.IsDir() {
+			s.audit(ctx, connID, in.Project, tool, "path="+p, "error")
+			return toolError(tool, fmt.Errorf("not a directory: %s", p)), nil, nil
+		}
+		root = resolved
+		scanned = relTo(g.Root(), resolved)
+	}
+
+	res, err := searchFiles(root, scanned, re, in.Glob, in.MaxResults, searchOptions{
+		includeIgnored: in.IncludeIgnored,
+		deadline:       time.Now().Add(searchBudget),
+	})
 	if err != nil {
-		s.audit(ctx, connID, in.Project, tool, "pattern="+truncateLine(in.Pattern), "error")
+		s.audit(ctx, connID, in.Project, tool, patternForAudit(in.Pattern)+" path="+scanned, "error")
 		return toolError(tool, err), nil, nil
 	}
 	s.audit(ctx, connID, in.Project, tool,
-		fmt.Sprintf("pattern=%s hits=%d scanned=%d", truncateLine(in.Pattern), len(res.Hits), res.FilesScanned), "executed")
+		fmt.Sprintf("%s path=%s hits=%d scanned=%d", patternForAudit(in.Pattern), scanned, len(res.Hits), res.FilesScanned), "executed")
 	return jsonResult(res, false), nil, nil
 }
 
@@ -350,14 +422,14 @@ func (s *Server) handleReadProjectFiles(ctx context.Context, req *mcp.CallToolRe
 		item := batchFile{Path: p}
 		resolved, err := g.Resolve(p)
 		if err != nil {
-			item.Error = err.Error()
+			item.Error = safeErrorText(err)
 			out.Failed++
 			out.Files = append(out.Files, item)
 			continue
 		}
 		content, err := readTextFile(resolved, relTo(g.Root(), resolved), 0, 0)
 		if err != nil {
-			item.Error = err.Error()
+			item.Error = safeErrorText(err)
 			out.Failed++
 			out.Files = append(out.Files, item)
 			continue
@@ -474,11 +546,20 @@ func (s *Server) handleReadHandoff(ctx context.Context, req *mcp.CallToolRequest
 	}, false), nil, nil
 }
 
-// audit records one tool call. The summary deliberately carries paths and
-// counts but never file contents (docs/SECURITY.md §5.3).
+// audit records one tool call. The summary carries paths and counts but never
+// file contents (docs/SECURITY.md §5.3).
+//
+// The summary is bounded here rather than at each call site, so a new tool
+// cannot widen it by accident.
 func (s *Server) audit(ctx context.Context, connID, workspaceID, tool, argsSummary, outcome string) {
 	if connID == "" {
 		return
+	}
+	if len(argsSummary) > maxAuditSummary {
+		argsSummary = argsSummary[:maxAuditSummary]
+	}
+	if len(workspaceID) > maxAuditSummary {
+		workspaceID = workspaceID[:maxAuditSummary]
 	}
 	_ = s.store.Audit(ctx, store.AuditEntry{
 		ConnectionID:  connID,
@@ -488,4 +569,20 @@ func (s *Server) audit(ctx context.Context, connID, workspaceID, tool, argsSumma
 		ArgsSummary:   argsSummary,
 		Outcome:       outcome,
 	})
+}
+
+// maxAuditSummary bounds one audit field. A workspace id and a path are both
+// caller-supplied, so neither is trusted to be short.
+const maxAuditSummary = 200
+
+// patternForAudit describes a search pattern without storing it.
+//
+// The pattern is free-form text the model wrote, and the model writes patterns
+// out of what it has read: a search for a token it saw in a config file would
+// otherwise land that token in the audit table and on the panel. A digest keeps
+// the log able to answer "was this the same search as last time" without
+// persisting the text.
+func patternForAudit(pattern string) string {
+	sum := sha256.Sum256([]byte(pattern))
+	return fmt.Sprintf("pattern#%x len=%d", sum[:6], len(pattern))
 }

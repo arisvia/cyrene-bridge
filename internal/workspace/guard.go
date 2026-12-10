@@ -74,10 +74,19 @@ func (g *Guard) Root() string { return g.root }
 // Resolve turns a tool-supplied path into an absolute path that is proven to
 // be inside the workspace.
 //
-// The returned path is the symlink-resolved one, and callers must operate on
-// it rather than on the original string. That is what closes the window where
-// a link is swapped after the check: the check and the operation both name
-// the same inode.
+// The returned path is the link-resolved one, and callers must operate on it
+// rather than on the original string: that way the read goes to the file the
+// check approved, not to whatever the caller's spelling of the path happens to
+// resolve to.
+//
+// It does not close the window entirely. The check and the read are two
+// separate opens of a path, so a writer who replaces a directory component with
+// a junction between them can still redirect the read. Closing that would mean
+// opening the file once and reading through the same handle, which the read
+// layer does not do; a caller that needs that guarantee has to re-check
+// containment after opening. The window needs a concurrent local writer who
+// already has write access to the workspace, which is a much narrower threat
+// than a model asking for a path outside it.
 func (g *Guard) Resolve(rel string) (string, error) {
 	if err := validateSyntax(rel); err != nil {
 		return "", err

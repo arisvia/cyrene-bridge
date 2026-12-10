@@ -488,7 +488,7 @@ async function main() {
     // otherwise they would prove "not found" instead of the guard that is
     // meant to be under test. Make them true rather than assuming a caller
     // supplied a suitable directory.
-    const { mkdirSync, writeFileSync, existsSync } = await import('node:fs');
+    const { mkdirSync, writeFileSync, existsSync, statSync } = await import('node:fs');
     const { join } = await import('node:path');
     mkdirSync(join(wsPath, '.git'), { recursive: true });
     if (!existsSync(join(wsPath, '.git', 'config'))) {
@@ -548,6 +548,45 @@ async function main() {
     ok('read_file numbers its lines', typeof rf.p?.content === 'string' && /^\s*1\t/.test(rf.p.content),
       String(rf.p?.content).slice(0, 80));
     ok('read_file reports the line count', typeof rf.p?.lines === 'number');
+
+    // ------------------------------------- large files, read in pieces
+    section('10a. Large files');
+    const bigPath = join(wsPath, 'big.log');
+    const bigLines = 40000;
+    const bigBody = Array.from({ length: bigLines },
+      (_, i) => `12-10 10:00:${String(i % 60).padStart(2, '0')}.000  I tag: log line ${i} ${'x'.repeat(40)}`).join('\n') + '\n';
+    writeFileSync(bigPath, bigBody);
+    const bigSize = statSync(bigPath).size;
+    ok('the fixture is past the whole-file limit', bigSize > 256 * 1024, `${bigSize} bytes`);
+
+    const whole = await callTool('read_file', { project: 'selftest', path: 'big.log' });
+    ok('reading a large file whole is refused', whole.r.json?.result?.isError === true, whole.text.slice(0, 160));
+    ok('the refusal says how to read it in pieces', /start_line/.test(whole.text), whole.text.slice(0, 200));
+
+    const first = await callTool('read_file', { project: 'selftest', path: 'big.log', start_line: 1, end_line: 50 });
+    ok('a line range of a large file succeeds', first.r.json?.result?.isError !== true, first.text.slice(0, 160));
+    ok('the range returns the lines asked for', first.p?.start_line === 1 && first.p?.end_line === 50,
+      `${first.p?.start_line}-${first.p?.end_line}`);
+    ok('the range carries the right content', String(first.p?.content).includes('log line 0') &&
+      !String(first.p?.content).includes('log line 50'), String(first.p?.content).slice(0, 120));
+    ok('the range says more of the file follows', first.p?.has_more === true, first.text.slice(0, 160));
+
+    const tail = await callTool('read_file', { project: 'selftest', path: 'big.log', start_line: bigLines - 5, end_line: bigLines });
+    ok('the last page of a large file succeeds', tail.r.json?.result?.isError !== true, tail.text.slice(0, 160));
+    ok('the last page does not claim more follows', tail.p?.has_more !== true, tail.text.slice(0, 160));
+
+    // ------------------------------------- searching an ignored directory
+    section('10a2. Searching ignored directories');
+    mkdirSync(join(wsPath, '.cache', 'boot'), { recursive: true });
+    writeFileSync(join(wsPath, '.cache', 'boot', 'logcat.txt'), 'FATAL: needle in the log\n');
+
+    const pruned = await callTool('search_files', { project: 'selftest', pattern: 'needle' });
+    ok('the default search skips .cache', (pruned.p?.hits || []).length === 0, pruned.text.slice(0, 160));
+    const included = await callTool('search_files', { project: 'selftest', pattern: 'needle', include_ignored: true });
+    ok('include_ignored finds a file under .cache', (included.p?.hits || []).length === 1, included.text.slice(0, 200));
+    const scoped = await callTool('search_files', { project: 'selftest', pattern: 'needle', path: '.cache' });
+    ok('a search scoped to .cache finds it too', (scoped.p?.hits || []).length === 1, scoped.text.slice(0, 200));
+    ok('the search reports what it scanned', typeof included.p?.scanned === 'string', included.text.slice(0, 160));
 
     const sf = await callTool('search_files', { project: 'selftest', pattern: 'package' });
     ok('search_files succeeds', sf.r.json?.result?.isError !== true, sf.text.slice(0, 160));

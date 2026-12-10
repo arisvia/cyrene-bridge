@@ -54,11 +54,20 @@ go-sdk 的 `ToolAnnotations` 里 `ReadOnlyHint` 是 `bool`，`DestructiveHint` �
 **路径守卫的行为**（`internal/workspace`，测试见 `guard_test.go`）：
 
 - 拒绝：空串、NUL 字符、UNC / 设备路径（`\\server\share`、`\\?\C:\…`）、协议 URL（`file://`、`https://`；单字母盘符不算）。
-- **先做词法包含判断，再解析符号链接**：工作区外的路径一律报 `outside_workspace`，无论目标是否存在。
+- **先做词法包含判断，再解析链接**：工作区外的路径一律报 `outside_workspace`，无论目标是否存在。
   否则"存在"与"不存在"返回不同错误，模型就能探测本机任意路径是否存在。
-- 符号链接解析后落在工作区外 → `outside_workspace`；返回的是**解析后的**路径，检查与后续读取指向同一个 inode。
-- 受保护：桥接器状态目录、工作区自身的 `.git`（按相对根判断，不误伤位于 `.git` 父目录下的工作区）。
+- **逐组件解析链接**，包含 Windows junction（mount point）。Go 把 junction 报成 `ModeIrregular` 而非
+  `ModeSymlink`，所以 `filepath.EvalSymlinks` 不会解析它——只对整条路径做一次 `Lstat` 也看不到路径中间的
+  junction。守卫因此手动逐段跟随，并把包含判断跑在最终目标上。
+- 链接解析后落在工作区外 → `outside_workspace`。返回的是**解析后的**路径，读取因此落在检查批准的那个文件上，
+  而不是调用方拼写的那个名字所指向的东西。
+- 受保护：桥接器状态目录、工作区自身的 `.git`（按相对根判断，不误伤位于 `.git` 父目录下的工作区）；
+  路径组件尾随的点与空格按 Win32 的规则归一化后再判定，`.git.` 与 `.git ` 都算 `.git`。
 - Windows：比较前统一小写，用 `filepath.Rel` 判断包含，避免 `C:\proj` 与 `C:\project` 前缀误判。
+
+**已知局限**：检查与读取是两次独立的打开，所以在这两步之间把目录组件换成 junction 的并发本地写入者仍能
+把读取导向别处。彻底关闭需要"打开一次、经同一句柄读取"，读文件层目前不是这样实现的。这个窗口要求攻击者
+**已经**对工作区有写权限，威胁面远窄于"模型请求工作区外的路径"。
 
 ### 3.2 写入（`write`）
 

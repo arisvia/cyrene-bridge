@@ -2,12 +2,15 @@ package mcpserver
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/arisvia/cyrene-bridge/internal/workspace"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -38,7 +41,7 @@ func newProject(t *testing.T) string {
 
 func TestListDirListsEntriesAndSortsDirectoriesFirst(t *testing.T) {
 	root := newProject(t)
-	got, err := listDir(root, ".", 0)
+	got, err := listDir(root, ".", 0, newBudget())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -74,7 +77,7 @@ func TestListDirListsEntriesAndSortsDirectoriesFirst(t *testing.T) {
 
 func TestListDirSkipsDependencyDirectories(t *testing.T) {
 	root := newProject(t)
-	got, err := listDir(root, ".", 0)
+	got, err := listDir(root, ".", 0, newBudget())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -89,7 +92,7 @@ func TestListDirSkipsDependencyDirectories(t *testing.T) {
 
 func TestListDirDepthIncludesChildren(t *testing.T) {
 	root := newProject(t)
-	got, err := listDir(root, ".", 1)
+	got, err := listDir(root, ".", 1, newBudget())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -142,9 +145,50 @@ func TestReadTextFileLineRange(t *testing.T) {
 	if strings.Contains(got.Content, "package main") {
 		t.Errorf("range leaked a line outside the range:\n%s", got.Content)
 	}
-	// Lines still reports the whole file, so the model knows how much is left.
-	if got.Lines != 5 {
-		t.Errorf("Lines = %d, want the whole file's 5", got.Lines)
+	// A streamed range stops as soon as it has what was asked for, so it
+	// cannot report a total line count. It reports whether more follows
+	// instead, which is what paging forward needs.
+	if got.Lines != 0 {
+		t.Errorf("Lines = %d, want it omitted for a streamed range", got.Lines)
+	}
+	// The file has 5 lines and the range stopped at 4, so one line follows.
+	if !got.HasMore {
+		t.Error("HasMore = false, but line 5 follows end_line 4")
+	}
+}
+
+// A range that stops before the end of the file must say so, or the model
+// cannot tell a complete answer from the first page of many.
+func TestReadTextFileRangeReportsMoreToCome(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "long.txt")
+	var b strings.Builder
+	for i := 1; i <= 100; i++ {
+		fmt.Fprintf(&b, "line %d\n", i)
+	}
+	mustWrite(t, path, b.String())
+
+	got, err := readTextFile(path, "long.txt", 1, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.StartLine != 1 || got.EndLine != 10 {
+		t.Errorf("range = %d-%d, want 1-10", got.StartLine, got.EndLine)
+	}
+	if !got.HasMore {
+		t.Error("HasMore = false, but 90 lines follow")
+	}
+	if strings.Contains(got.Content, "line 11") {
+		t.Errorf("range leaked a line past end_line:\n%s", got.Content)
+	}
+
+	// Reading the last page must not claim there is more.
+	last, err := readTextFile(path, "long.txt", 95, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if last.HasMore {
+		t.Error("HasMore = true on the final page")
 	}
 }
 
@@ -192,11 +236,103 @@ func TestReadTextFileRefusesOversizedFiles(t *testing.T) {
 	mustWrite(t, path, big)
 	_, err := readTextFile(path, "big.txt", 0, 0)
 	if err == nil {
-		t.Fatal("an oversized file was read")
+		t.Fatal("an oversized file was read whole")
 	}
 	// The message has to tell the model what to do instead.
-	if !strings.Contains(err.Error(), "limit") {
-		t.Errorf("error does not mention the limit: %v", err)
+	for _, want := range []string{"start_line", "end_line"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error does not mention %s: %v", want, err)
+		}
+	}
+}
+
+// The point of streaming: a file far past the whole-file limit can still be
+// read a range at a time. This is what makes log analysis possible at all.
+func TestReadTextFileReadsRangesOfOversizedFiles(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "logcat.txt")
+	var b strings.Builder
+	for i := 1; i <= 40000; i++ {
+		fmt.Fprintf(&b, "12-10 10:%02d:%02d.000  I tag: line %d padding %s\n", i/60%60, i%60, i, strings.Repeat("x", 40))
+	}
+	mustWrite(t, path, b.String())
+
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Size() <= maxFileBytes {
+		t.Fatalf("fixture is %d bytes, must exceed the %d whole-file limit", info.Size(), maxFileBytes)
+	}
+
+	// Whole-file read is still refused.
+	if _, err := readTextFile(path, "logcat.txt", 0, 0); err == nil {
+		t.Error("the oversized file was read whole")
+	}
+
+	// A range works, and reports the lines it was asked for.
+	got, err := readTextFile(path, "logcat.txt", 1000, 1010)
+	if err != nil {
+		t.Fatalf("reading a range of an oversized file: %v", err)
+	}
+	if got.StartLine != 1000 || got.EndLine != 1010 {
+		t.Errorf("range = %d-%d, want 1000-1010", got.StartLine, got.EndLine)
+	}
+	if !strings.Contains(got.Content, "line 1000") {
+		t.Errorf("range content missing line 1000:\n%s", got.Content)
+	}
+	if !strings.Contains(got.Content, "line 1010") {
+		t.Errorf("range content missing line 1010:\n%s", got.Content)
+	}
+	if strings.Contains(got.Content, "line 999") || strings.Contains(got.Content, "line 1011") {
+		t.Errorf("range leaked lines outside it:\n%s", got.Content)
+	}
+	if !got.HasMore {
+		t.Error("HasMore = false, but the file continues")
+	}
+
+	// A range near the end works too.
+	tail, err := readTextFile(path, "logcat.txt", 39995, 40000)
+	if err != nil {
+		t.Fatalf("reading the tail: %v", err)
+	}
+	if tail.HasMore {
+		t.Error("HasMore = true at the end of the file")
+	}
+}
+
+// An unbounded range must still be capped, or it would load the whole log.
+func TestReadTextFileCapsAnUnboundedRange(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "long.txt")
+	var b strings.Builder
+	for i := 1; i <= maxRangeLines+500; i++ {
+		fmt.Fprintf(&b, "line %d\n", i)
+	}
+	mustWrite(t, path, b.String())
+
+	got, err := readTextFile(path, "long.txt", 1, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.EndLine != maxRangeLines {
+		t.Errorf("EndLine = %d, want the cap at %d", got.EndLine, maxRangeLines)
+	}
+	if !got.HasMore {
+		t.Error("HasMore = false, but the range was capped")
+	}
+}
+
+// A binary file must be refused even when a range is requested, so a range
+// cannot be used to read the first lines of a binary.
+func TestReadTextFileRefusesBinaryWithARange(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "blob.bin")
+	if err := os.WriteFile(path, append([]byte{0x00, 0x01}, []byte("text after\n")...), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readTextFile(path, "blob.bin", 1, 10); err == nil {
+		t.Error("a binary file was read through a line range")
 	}
 }
 
@@ -262,7 +398,7 @@ func TestImageDimensions(t *testing.T) {
 
 func TestSearchFilesFindsMatches(t *testing.T) {
 	root := newProject(t)
-	res, err := searchFiles(root, ".", regexp.MustCompile(`func\s+\w+`), "", 0)
+	res, err := searchFiles(root, ".", regexp.MustCompile(`func\s+\w+`), "", 0, searchOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -282,7 +418,7 @@ func TestSearchFilesFindsMatches(t *testing.T) {
 func TestSearchFilesSkipsDependencyDirectories(t *testing.T) {
 	root := newProject(t)
 	// node_modules contains the same needle; it must not appear.
-	res, err := searchFiles(root, ".", regexp.MustCompile(`needle`), "", 0)
+	res, err := searchFiles(root, ".", regexp.MustCompile(`needle`), "", 0, searchOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -293,7 +429,7 @@ func TestSearchFilesSkipsDependencyDirectories(t *testing.T) {
 
 func TestSearchFilesGlobRestrictsNames(t *testing.T) {
 	root := newProject(t)
-	res, err := searchFiles(root, ".", regexp.MustCompile(`package main`), "*.go", 0)
+	res, err := searchFiles(root, ".", regexp.MustCompile(`package main`), "*.go", 0, searchOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -310,7 +446,7 @@ func TestSearchFilesGlobRestrictsNames(t *testing.T) {
 func TestSearchFilesRejectsUnsafeGlobs(t *testing.T) {
 	root := newProject(t)
 	for _, glob := range []string{"../*", "src/*.go", `src\*.go`, "a/../b"} {
-		_, err := searchFiles(root, ".", regexp.MustCompile("x"), glob, 0)
+		_, err := searchFiles(root, ".", regexp.MustCompile("x"), glob, 0, searchOptions{})
 		if err == nil {
 			t.Errorf("glob %q was accepted", glob)
 		}
@@ -322,7 +458,7 @@ func TestSearchFilesHonoursTheResultLimit(t *testing.T) {
 	for i := range 50 {
 		mustWrite(t, filepath.Join(root, "f"+string(rune('a'+i%26))+string(rune('0'+i/26))+".txt"), "needle\nneedle\n")
 	}
-	res, err := searchFiles(root, ".", regexp.MustCompile("needle"), "", 5)
+	res, err := searchFiles(root, ".", regexp.MustCompile("needle"), "", 5, searchOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -339,7 +475,7 @@ func TestSearchFilesCountsScannedAndSkipped(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, "blob.bin"), []byte{0, 1, 2}, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	res, err := searchFiles(root, ".", regexp.MustCompile("nothing-matches-this"), "", 0)
+	res, err := searchFiles(root, ".", regexp.MustCompile("nothing-matches-this"), "", 0, searchOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -355,7 +491,7 @@ func TestSearchFilesCountsScannedAndSkipped(t *testing.T) {
 // still say the file was looked at.
 func TestSearchFilesDistinguishesAbsentFromUnsearched(t *testing.T) {
 	root := newProject(t)
-	res, err := searchFiles(root, ".", regexp.MustCompile("zzz-not-present"), "", 0)
+	res, err := searchFiles(root, ".", regexp.MustCompile("zzz-not-present"), "", 0, searchOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -370,7 +506,7 @@ func TestSearchFilesDistinguishesAbsentFromUnsearched(t *testing.T) {
 func TestSearchFilesSkipsOversizedFiles(t *testing.T) {
 	root := t.TempDir()
 	mustWrite(t, filepath.Join(root, "huge.txt"), strings.Repeat("needle\n", maxSearchFileBytes/7+10))
-	res, err := searchFiles(root, ".", regexp.MustCompile("needle"), "", 0)
+	res, err := searchFiles(root, ".", regexp.MustCompile("needle"), "", 0, searchOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -385,7 +521,7 @@ func TestSearchFilesSkipsOversizedFiles(t *testing.T) {
 func TestSearchFilesTruncatesLongLines(t *testing.T) {
 	root := t.TempDir()
 	mustWrite(t, filepath.Join(root, "min.js"), "needle"+strings.Repeat("x", 5000))
-	res, err := searchFiles(root, ".", regexp.MustCompile("needle"), "", 0)
+	res, err := searchFiles(root, ".", regexp.MustCompile("needle"), "", 0, searchOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -405,13 +541,78 @@ func TestSearchFilesDoesNotFollowSymlinkedDirectories(t *testing.T) {
 	if err := os.Symlink(outside, link); err != nil {
 		t.Skipf("this platform cannot create symlinks: %v", err)
 	}
-	res, err := searchFiles(root, ".", regexp.MustCompile("needle"), "", 0)
+	res, err := searchFiles(root, ".", regexp.MustCompile("needle"), "", 0, searchOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, h := range res.Hits {
 		if strings.Contains(h.Path, "linked") {
 			t.Errorf("the walk followed a symlinked directory: %+v", h)
+		}
+	}
+}
+
+// A log directory is exactly where a question is sometimes aimed, so the
+// caller has to be able to opt into walking .cache and node_modules.
+func TestSearchFilesIncludeIgnored(t *testing.T) {
+	root := newProject(t)
+	mustWrite(t, filepath.Join(root, ".cache", "boot", "logcat.txt"), "FATAL: needle in the log\n")
+	mustWrite(t, filepath.Join(root, "node_modules", "dep", "index.js"), "needle in a dependency\n")
+
+	// Default: both are pruned, so nothing is found.
+	def, err := searchFiles(root, ".", regexp.MustCompile("needle"), "", 0, searchOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(def.Hits) != 0 {
+		t.Errorf("default search walked a skipped directory: %+v", def.Hits)
+	}
+
+	// Opted in: both are found.
+	all, err := searchFiles(root, ".", regexp.MustCompile("needle"), "", 0, searchOptions{includeIgnored: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(all.Hits) != 2 {
+		t.Errorf("include_ignored search found %d hits, want 2: %+v", len(all.Hits), all.Hits)
+	}
+}
+
+// A search that runs out of time must say so, or an empty result reads as an
+// absence when it only means "did not finish".
+func TestSearchFilesReportsTimeout(t *testing.T) {
+	root := t.TempDir()
+	for i := range 40 {
+		mustWrite(t, filepath.Join(root, fmt.Sprintf("f%d.txt", i)), "needle\n")
+	}
+	res, err := searchFiles(root, ".", regexp.MustCompile("needle"), "", 0, searchOptions{
+		deadline: time.Now().Add(-time.Second), // already past
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.TimedOut {
+		t.Error("TimedOut = false, but the deadline had already passed")
+	}
+	if len(res.Hits) != 0 {
+		t.Errorf("a search that timed out immediately returned %d hits", len(res.Hits))
+	}
+}
+
+// The scanned subtree is reported, so the model knows what was and was not
+// searched.
+func TestSearchFilesReportsWhatItScanned(t *testing.T) {
+	root := newProject(t)
+	res, err := searchFiles(filepath.Join(root, "src"), "src", regexp.MustCompile("package"), "", 0, searchOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Scanned != "src" {
+		t.Errorf("Scanned = %q, want src", res.Scanned)
+	}
+	for _, h := range res.Hits {
+		if strings.HasPrefix(h.Path, "..") || filepath.IsAbs(h.Path) {
+			t.Errorf("hit path is not relative to the scanned subtree: %q", h.Path)
 		}
 	}
 }
@@ -465,4 +666,93 @@ func TestToolErrorShapes(t *testing.T) {
 	if payload["message"] != "no permission" {
 		t.Errorf("message = %v, want the denial text", payload["message"])
 	}
+}
+
+// A failing entry in a batch must not hand out the absolute layout of the
+// machine alongside the other files' contents.
+func TestSafeErrorTextDropsAbsolutePaths(t *testing.T) {
+	root := t.TempDir()
+	secret := filepath.Join(root, "deep", "secret.txt")
+	mustWrite(t, secret, "x\n")
+
+	// The shape os.Open produces on a missing file.
+	_, err := os.Open(filepath.Join(root, "deep", "missing.txt"))
+	if err == nil {
+		t.Fatal("expected an error opening a missing file")
+	}
+	if !strings.Contains(err.Error(), root) {
+		t.Fatalf("the raw error does not contain the path, so the test proves nothing: %v", err)
+	}
+	got := safeErrorText(err)
+	if strings.Contains(got, root) || strings.Contains(got, "missing.txt") {
+		t.Errorf("safeErrorText leaked a path: %q", got)
+	}
+	if got == "" {
+		t.Error("safeErrorText returned an empty message")
+	}
+}
+
+func TestSafeErrorTextKeepsSentinelMessages(t *testing.T) {
+	// The guard's own errors are already workspace-relative and say what to
+	// do, so they must survive redaction intact.
+	for _, err := range []error{
+		workspace.ErrNotFound,
+		workspace.ErrOutsideWorkspace,
+		workspace.ErrProtectedPath,
+		workspace.ErrInvalidPath,
+	} {
+		if got := safeErrorText(err); got != err.Error() {
+			t.Errorf("safeErrorText(%v) = %q, want it unchanged", err, got)
+		}
+	}
+}
+
+// A search pattern is free-form text the model wrote out of what it has read,
+// so it must not reach the audit table verbatim.
+func TestPatternForAuditDoesNotStoreThePattern(t *testing.T) {
+	secret := `password\s*=\s*hunter2`
+	got := patternForAudit(secret)
+	if strings.Contains(got, "hunter2") || strings.Contains(got, "password") {
+		t.Errorf("patternForAudit leaked the pattern: %q", got)
+	}
+	// It still has to distinguish one search from another.
+	if patternForAudit(secret) != patternForAudit(secret) {
+		t.Error("patternForAudit is not deterministic")
+	}
+	if patternForAudit("a") == patternForAudit("b") {
+		t.Error("different patterns produced the same digest")
+	}
+}
+
+// The entry cap is per directory, so without a shared budget a wide tree at
+// depth 3 could emit on the order of 500^4 entries.
+func TestListDirCapsTheWholeResponse(t *testing.T) {
+	root := t.TempDir()
+	// Three levels of 30 directories each, each holding 30 files.
+	for a := range 30 {
+		for b := range 30 {
+			for c := range 30 {
+				dir := filepath.Join(root, fmt.Sprintf("d%d", a), fmt.Sprintf("e%d", b), fmt.Sprintf("f%d", c))
+				mustWrite(t, filepath.Join(dir, "x.txt"), "x\n")
+			}
+		}
+	}
+	got, err := listDir(root, ".", 3, newBudget())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if countEntries(got.Entries) > maxTotalEntries {
+		t.Errorf("listing returned %d entries, over the %d budget", countEntries(got.Entries), maxTotalEntries)
+	}
+	if !got.Truncated {
+		t.Error("Truncated = false, but the budget was reached")
+	}
+}
+
+func countEntries(entries []dirEntry) int {
+	n := len(entries)
+	for _, e := range entries {
+		n += countEntries(e.Children)
+	}
+	return n
 }
