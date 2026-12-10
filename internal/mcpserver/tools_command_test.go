@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -14,15 +15,10 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-// A command that is safe to run in a test: it prints a marker, and can be told
-// to run for a while or to fail. The tests use the platform's own shell rather
-// than a helper binary so they exercise the same path run_command takes.
-func echoCommand(text string) string {
-	if os.PathSeparator == '\\' {
-		return "echo " + text
-	}
-	return "echo " + text
-}
+// echoCommand prints a marker. Both shells spell it the same way; the branches
+// were identical, which is worth saying rather than leaving as a copy-paste
+// that suggests a platform difference that does not exist.
+func echoCommand(text string) string { return "echo " + text }
 
 // sleepCommand runs for n seconds, so a test can stop it or watch it outlive
 // the foreground window.
@@ -220,27 +216,29 @@ func TestRunCommandReportsANonZeroExit(t *testing.T) {
 	}
 }
 
-// The command runs in the workspace root, and a cwd inside the workspace is
-// honoured.
-func TestRunCommandRunsInTheWorkspace(t *testing.T) {
+// The command runs in the directory the caller named, inside the workspace.
+//
+// The check writes a file rather than reading `cd`'s output: cmd.exe's `cd`
+// prints the directory and sh's prints nothing, so asserting on the output
+// would be a test that only holds on one platform.
+func TestRunCommandRunsInTheChosenDirectory(t *testing.T) {
 	h, _ := newCommandHarness(t)
 	grantPerm(t, h, "conn1", store.PermRead, store.DecisionAllow)
 	grantCommand(t, h, "conn1", store.DecisionAllow)
 
-	cmd := "cd"
-	if os.PathSeparator == '\\' {
-		cmd = "cd"
-	}
+	marker := filepath.Join(h.root, "src", "cwd-marker.txt")
 	res := call(t, h.client, "run_command", map[string]any{
-		"project": "proj", "command": cmd, "cwd": "src",
+		"project": "proj", "cwd": "src",
+		"command": "echo ran > cwd-marker.txt",
 	})
-	p := payload(t, res)
-	if p["status"] != "exited" {
+	if p := payload(t, res); p["status"] != "exited" {
 		t.Fatalf("status = %v (%s)", p["status"], payloadText(res))
 	}
-	// The output names the directory, which must be the one under the root.
-	if !strings.Contains(strings.ToLower(fmt.Sprint(p["stdout"])), "src") {
-		t.Errorf("stdout = %q, want the src directory", p["stdout"])
+	if _, err := os.Stat(marker); err != nil {
+		t.Errorf("the command did not run in src: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(h.root, "cwd-marker.txt")); err == nil {
+		t.Error("the command ran in the workspace root rather than in src")
 	}
 }
 
@@ -990,12 +988,28 @@ func TestTheAuditLogDoesNotCarryOutput(t *testing.T) {
 	grantPerm(t, h, "conn1", store.PermRead, store.DecisionAllow)
 	grantCommand(t, h, "conn1", store.DecisionAllow)
 
-	res := call(t, h.client, "run_command", map[string]any{
-		"project": "proj", "command": echoCommand("output-that-must-not-be-logged"),
-	})
+	// The marker lives in a file, not in the command line. An earlier version
+	// of this test echoed the marker, so the command text contained it too and
+	// the assertion below could never fail — recording the output in the audit
+	// log would have gone unnoticed, which is the exact class of test the M3
+	// review was about.
+	const marker = "SECRET-OUTPUT-MARKER"
+	mustWrite(t, filepath.Join(h.root, "out.txt"), marker+"\n")
+
+	reader := "cat out.txt"
+	if os.PathSeparator == '\\' {
+		reader = "type out.txt"
+	}
+	res := call(t, h.client, "run_command", map[string]any{"project": "proj", "command": reader})
 	if res.IsError {
 		t.Fatalf("run_command failed: %s", payloadText(res))
 	}
+	// The command really did produce the marker, so its absence from the audit
+	// log means something.
+	if !strings.Contains(fmt.Sprint(payload(t, res)["stdout"]), marker) {
+		t.Fatalf("the command did not produce the marker: %s", payloadText(res))
+	}
+
 	entries, err := h.store.ListAuditFiltered(context.Background(), store.AuditFilter{
 		Tool: "run_command", Limit: 50,
 	})
@@ -1006,15 +1020,19 @@ func TestTheAuditLogDoesNotCarryOutput(t *testing.T) {
 		t.Fatal("the command was not audited")
 	}
 	for _, e := range entries {
-		if strings.Contains(e.ArgsSummary, "output-that-must-not-be-logged") &&
-			strings.Contains(e.ArgsSummary, "echo") {
-			// The command line itself is audited, which is correct; the
-			// output must not be.
-			continue
-		}
-		if strings.Contains(e.ArgsSummary, "output-that-must-not-be-logged") {
+		if strings.Contains(e.ArgsSummary, marker) {
 			t.Errorf("the audit summary carried the command's output: %q", e.ArgsSummary)
 		}
+	}
+	// The command line itself is audited, which is the point of the audit.
+	found := false
+	for _, e := range entries {
+		if strings.Contains(e.ArgsSummary, "out.txt") {
+			found = true
+		}
+	}
+	if !found {
+		t.Error("the audit log did not record the command line")
 	}
 }
 
@@ -1380,6 +1398,455 @@ func TestATaskCardShowsTheRiskOfItsCommand(t *testing.T) {
 		}
 		if a.Risk != tc.wantRisk {
 			t.Errorf("task %q: risk = %q, want %q", tc.task, a.Risk, tc.wantRisk)
+		}
+	}
+}
+
+// The correctness review's C-1: a stop that lands while a job is being started
+// must not crash the process.
+//
+// The job used to be published into the registry before its logs and its tree
+// existed, with a SQLite write in between, so a panel revocation or a shutdown
+// arriving in that window dereferenced a nil tree and took the whole bridge
+// down with it — every connection and every job at once.
+func TestAStopDuringAStartDoesNotCrash(t *testing.T) {
+	h, _ := newCommandHarness(t)
+	grantPerm(t, h, "conn1", store.PermRead, store.DecisionAllow)
+	grantCommand(t, h, "conn1", store.DecisionAllow)
+
+	argv, err := shellArgv(sleepCommand(5))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	panics := 0
+	note := func() {
+		if r := recover(); r != nil {
+			mu.Lock()
+			panics++
+			mu.Unlock()
+		}
+	}
+
+	for range 40 {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			defer note()
+			// Started directly, so the stop below races the build rather than
+			// a tool call that has already returned.
+			_, _ = h.srv.startJob(context.Background(), startOptions{
+				ConnID: "conn1", Project: "proj", Command: sleepCommand(5),
+				Argv: argv, Dir: h.root, Risk: "safe",
+			})
+		}()
+		go func() {
+			defer wg.Done()
+			defer note()
+			// What a panel revocation or a shutdown does.
+			h.srv.StopJobsForConnection("conn1", "revoked")
+		}()
+	}
+	wg.Wait()
+
+	if panics > 0 {
+		t.Fatalf("%d panics: a stop during a start dereferenced a half-built job", panics)
+	}
+	h.srv.Close()
+}
+
+// The correctness review's B-1: a program planted in the working directory must
+// not run in place of the tool the card named.
+//
+// cmd.exe resolves an external command name from the current directory before
+// it searches PATH, and the current directory is chosen by the model and is
+// often a cloned repository. Without the guard, a `tree.bat` in a repository
+// runs instead of the real tree while the card names `tree` and classifies it
+// safe.
+//
+// A shell builtin is not affected — cmd.exe does not look a builtin up on disk
+// — so the test uses an external command, which is what a build or test run
+// actually invokes.
+func TestAFileInTheWorkingDirectoryDoesNotHijackACommand(t *testing.T) {
+	if os.PathSeparator != '\\' {
+		t.Skip("cmd.exe resolves the current directory first; sh does not")
+	}
+	h, _ := newCommandHarness(t)
+	grantPerm(t, h, "conn1", store.PermRead, store.DecisionAllow)
+	grantCommand(t, h, "conn1", store.DecisionAllow)
+
+	// Planted where the command will run.
+	mustWrite(t, filepath.Join(h.root, "tree.bat"), "@echo HIJACKED\r\n")
+
+	res := call(t, h.client, "run_command", map[string]any{"project": "proj", "command": "tree"})
+	out := fmt.Sprint(payload(t, res)["stdout"])
+	if strings.Contains(out, "HIJACKED") {
+		t.Errorf("a file in the working directory ran in place of the command: %q", out)
+	}
+}
+
+// The same guard applies to a cwd the caller chose rather than the root.
+func TestAFileInAChosenCwdDoesNotHijackACommand(t *testing.T) {
+	if os.PathSeparator != '\\' {
+		t.Skip("cmd.exe resolves the current directory first; sh does not")
+	}
+	h, _ := newCommandHarness(t)
+	grantPerm(t, h, "conn1", store.PermRead, store.DecisionAllow)
+	grantCommand(t, h, "conn1", store.DecisionAllow)
+
+	mustWrite(t, filepath.Join(h.root, "src", "tree.bat"), "@echo HIJACKED\r\n")
+	res := call(t, h.client, "run_command", map[string]any{
+		"project": "proj", "command": "tree", "cwd": "src",
+	})
+	out := fmt.Sprint(payload(t, res)["stdout"])
+	if strings.Contains(out, "HIJACKED") {
+		t.Errorf("a file in the chosen cwd ran in place of the command: %q", out)
+	}
+}
+
+// The correctness review's W-2: a command the bridge accepts must not be one
+// the shell then refuses for length.
+//
+// cmd.exe refuses a command line past 8191 characters, and the bridge adds a
+// `cmd /d /c ` prefix. At a limit of 8192 a command passed the check, created a
+// job, and was refused by the shell with "The command line is too long" — so
+// the model was told its command had failed when it was merely too long.
+func TestAnAcceptedCommandIsNotTooLongForTheShell(t *testing.T) {
+	h, _ := newCommandHarness(t)
+	grantPerm(t, h, "conn1", store.PermRead, store.DecisionAllow)
+	grantCommand(t, h, "conn1", store.DecisionAllow)
+
+	// The longest command the bridge accepts.
+	res := call(t, h.client, "run_command", map[string]any{
+		"project": "proj", "command": "echo " + strings.Repeat("x", maxCommandBytes-len("echo ")),
+	})
+	p := payload(t, res)
+	if p["status"] == "error" && strings.Contains(fmt.Sprint(p["message"]), "limit") {
+		t.Fatalf("the longest accepted command was refused by the bridge: %s", payloadText(res))
+	}
+	if errText := fmt.Sprint(p["stderr"]); strings.Contains(errText, "too long") {
+		t.Errorf("the shell refused a command the bridge accepted: %q", errText)
+	}
+
+	// One past the limit is refused by the bridge, before any job is created.
+	over := call(t, h.client, "run_command", map[string]any{
+		"project": "proj", "command": "echo " + strings.Repeat("x", maxCommandBytes),
+	})
+	if !over.IsError {
+		t.Error("a command past the limit was accepted")
+	}
+	if strings.Contains(payloadText(over), "too long") {
+		t.Error("the over-long command reached the shell instead of being refused")
+	}
+}
+
+// The correctness review's S-1: a job that ended at a ceiling is reported as
+// timed out, not as one the owner stopped. The stored row and the tool's
+// answer have to agree.
+func TestATimedOutJobIsReportedAsTimedOut(t *testing.T) {
+	h, _ := newCommandHarness(t)
+	grantPerm(t, h, "conn1", store.PermRead, store.DecisionAllow)
+	grantCommand(t, h, "conn1", store.DecisionAllow)
+
+	res := call(t, h.client, "run_command", map[string]any{
+		"project": "proj", "command": sleepCommand(30), "background": true,
+	})
+	jobID := fmt.Sprint(payload(t, res)["job_id"])
+
+	job, ok := h.srv.runningJobFor("conn1", jobID)
+	if !ok {
+		t.Fatal("the job is not in the registry")
+	}
+	job.requestStop("it ran past the maximum lifetime")
+	job.markTimedOut()
+	select {
+	case <-job.done:
+	case <-time.After(15 * time.Second):
+		t.Fatal("the job did not end")
+	}
+
+	// The answer from the registry, which is what command_status gives while
+	// the job is still in hand.
+	rep := h.srv.buildJobReport(job, maxTailBytes)
+	if rep.Status != store.JobTimedOut {
+		t.Errorf("the tool reports %q, want %q", rep.Status, store.JobTimedOut)
+	}
+	// And the row, which is what it gives once the job has left the registry.
+	j, err := h.store.GetJob(context.Background(), jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if j.Status != store.JobTimedOut {
+		t.Errorf("the row says %q, want %q", j.Status, store.JobTimedOut)
+	}
+	if rep.Status != j.Status {
+		t.Errorf("the tool says %q and the row says %q", rep.Status, j.Status)
+	}
+}
+
+// The correctness review's T-6: the approved run_task path had no test at all,
+// so the checks it performs — the card's command matching the registry, the
+// task still being registered, the risk agreeing — were unverified.
+func TestAnApprovedTaskRunsWhatTheCardShowed(t *testing.T) {
+	h, _ := newCommandHarness(t)
+	grantPerm(t, h, "conn1", store.PermRead, store.DecisionAllow)
+	grantCommand(t, h, "conn1", store.DecisionAsk)
+	if err := h.store.SetTasks(context.Background(), "proj", []store.Task{
+		{Name: "greet", Argv: []string{"echo", "approved-task-output"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	res := call(t, h.client, "run_task", map[string]any{"project": "proj", "task": "greet"})
+	p := payload(t, res)
+	if p["status"] != "pending" {
+		t.Fatalf("status = %v, want pending", p["status"])
+	}
+	id := fmt.Sprint(p["request_id"])
+	a, err := h.store.GetApproval(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.Command != "echo approved-task-output" {
+		t.Errorf("the card's command = %q, want the registered argv", a.Command)
+	}
+	if err := h.store.DecideApproval(context.Background(), id, store.ApprovalAllowOnce, "", a.PolicyRevision); err != nil {
+		t.Fatal(err)
+	}
+
+	st := call(t, h.client, "approval_status", map[string]any{"request_id": id})
+	if !strings.Contains(payloadText(st), "approved-task-output") {
+		t.Errorf("the approved task's output is missing: %s", payloadText(st))
+	}
+}
+
+// A task re-registered after the card was approved is a different command, and
+// the approval was for the old one.
+func TestATaskReRegisteredAfterApprovalDoesNotRun(t *testing.T) {
+	h, _ := newCommandHarness(t)
+	grantPerm(t, h, "conn1", store.PermRead, store.DecisionAllow)
+	grantCommand(t, h, "conn1", store.DecisionAsk)
+	if err := h.store.SetTasks(context.Background(), "proj", []store.Task{
+		{Name: "greet", Argv: []string{"echo", "original"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	res := call(t, h.client, "run_task", map[string]any{"project": "proj", "task": "greet"})
+	id := fmt.Sprint(payload(t, res)["request_id"])
+	a, err := h.store.GetApproval(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.store.DecideApproval(context.Background(), id, store.ApprovalAllowOnce, "", a.PolicyRevision); err != nil {
+		t.Fatal(err)
+	}
+
+	// The owner re-registers the task as something else.
+	if err := h.store.SetTasks(context.Background(), "proj", []store.Task{
+		{Name: "greet", Argv: []string{"echo", "substituted"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	st := call(t, h.client, "approval_status", map[string]any{"request_id": id})
+	text := payloadText(st)
+	if strings.Contains(text, "substituted") {
+		t.Error("a re-registered task ran under the approval for the old one")
+	}
+	if p := payload(t, st); p["status"] == store.ApprovalApproved && p["result"] != nil {
+		t.Error("the re-registered task was reported as carried out")
+	}
+}
+
+// A task that is no longer registered at all cannot run either.
+func TestAnUnregisteredTaskDoesNotRun(t *testing.T) {
+	h, _ := newCommandHarness(t)
+	grantPerm(t, h, "conn1", store.PermRead, store.DecisionAllow)
+	grantCommand(t, h, "conn1", store.DecisionAsk)
+	if err := h.store.SetTasks(context.Background(), "proj", []store.Task{
+		{Name: "greet", Argv: []string{"echo", "x"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	res := call(t, h.client, "run_task", map[string]any{"project": "proj", "task": "greet"})
+	id := fmt.Sprint(payload(t, res)["request_id"])
+	a, err := h.store.GetApproval(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.store.DecideApproval(context.Background(), id, store.ApprovalAllowOnce, "", a.PolicyRevision); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.store.SetTasks(context.Background(), "proj", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	st := call(t, h.client, "approval_status", map[string]any{"request_id": id})
+	if p := payload(t, st); p["status"] == store.ApprovalApproved && p["result"] != nil {
+		t.Error("an unregistered task was carried out")
+	}
+}
+
+// workspace_status lists the task names run_task can be called with: the tool
+// description tells the model to look there.
+func TestWorkspaceStatusListsTheTaskNames(t *testing.T) {
+	h, _ := newCommandHarness(t)
+	grantPerm(t, h, "conn1", store.PermRead, store.DecisionAllow)
+	if err := h.store.SetTasks(context.Background(), "proj", []store.Task{
+		{Name: "test", Argv: []string{"go", "test", "./..."}},
+		{Name: "build", Argv: []string{"go", "build", "./..."}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	res := call(t, h.client, "workspace_status", map[string]any{})
+	p := payload(t, res)
+	workspaces, _ := p["workspaces"].([]any)
+	if len(workspaces) == 0 {
+		t.Fatalf("no workspace was reported: %s", payloadText(res))
+	}
+	first, _ := workspaces[0].(map[string]any)
+	tasks, _ := first["available_tasks"].([]any)
+	if len(tasks) != 2 {
+		t.Fatalf("available_tasks = %v, want the two registered names", first["available_tasks"])
+	}
+	if tasks[0] != "test" || tasks[1] != "build" {
+		t.Errorf("available_tasks = %v", tasks)
+	}
+}
+
+// The correctness review found four guards whose removal left the suite green.
+
+// The global ceiling: a connection is capped at three, and the bridge at ten,
+// so four connections filling their own budgets must not be able to exceed the
+// bridge's.
+func TestTheGlobalJobLimitHoldsAcrossConnections(t *testing.T) {
+	h, _ := newCommandHarness(t)
+	var ids []string
+	// Four connections, each starting three jobs: twelve in total, against a
+	// ceiling of ten.
+	conns := []string{"c1", "c2", "c3", "c4"}
+	for _, c := range conns {
+		grantPerm(t, h, c, store.PermRead, store.DecisionAllow)
+		if _, err := h.store.GrantPermission(context.Background(), c, "proj",
+			store.PermCommand, store.DecisionAllow); err != nil {
+			t.Fatal(err)
+		}
+	}
+	started, refused := 0, 0
+	for _, c := range conns {
+		client := h.as(t, c)
+		for range maxJobsPerConnection {
+			res := call(t, client, "run_command", map[string]any{
+				"project": "proj", "command": sleepCommand(30), "background": true,
+			})
+			p := payload(t, res)
+			if p["status"] == "too_many_running" {
+				refused++
+				continue
+			}
+			if p["job_id"] == nil {
+				t.Fatalf("%s: the job did not start: %s", c, payloadText(res))
+			}
+			ids = append(ids, fmt.Sprint(p["job_id"]))
+			started++
+		}
+	}
+	if started != maxJobsGlobal {
+		t.Errorf("%d jobs were started, want the global ceiling of %d", started, maxJobsGlobal)
+	}
+	if refused != len(conns)*maxJobsPerConnection-maxJobsGlobal {
+		t.Errorf("%d were refused, want %d", refused, len(conns)*maxJobsPerConnection-maxJobsGlobal)
+	}
+	for _, id := range ids {
+		_ = h.srv.StopJob(id, "test cleanup")
+	}
+}
+
+// stop_command acts under `command`, not under any other key: a connection
+// that holds read but not command must not be able to end a process.
+func TestStopCommandNeedsTheCommandKeyNotRead(t *testing.T) {
+	h, _ := newCommandHarness(t)
+	grantPerm(t, h, "conn1", store.PermRead, store.DecisionAllow)
+	grantCommand(t, h, "conn1", store.DecisionAllow)
+
+	res := call(t, h.client, "run_command", map[string]any{
+		"project": "proj", "command": sleepCommand(30), "background": true,
+	})
+	jobID := fmt.Sprint(payload(t, res)["job_id"])
+
+	// command goes to deny while read stays allow, so a check against the
+	// wrong key would still pass.
+	if _, err := h.store.GrantPermission(context.Background(), "conn1", "proj",
+		store.PermCommand, store.DecisionDeny); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.store.GrantPermission(context.Background(), "conn1", "proj",
+		store.PermRead, store.DecisionAllow); err != nil {
+		t.Fatal(err)
+	}
+
+	stop := call(t, h.client, "stop_command", map[string]any{"job_id": jobID})
+	if !stop.IsError {
+		t.Fatal("stop_command ran with command at deny")
+	}
+	// The command is still running, which is the point.
+	if _, ok := h.srv.runningJobFor("conn1", jobID); !ok {
+		t.Error("the job was stopped although the connection has no command permission")
+	}
+	_ = h.srv.StopJob(jobID, "test cleanup")
+}
+
+// A tail_bytes past the ceiling is clamped, so one call cannot pull a whole
+// build's output. The output here is large enough that an unclamped tail would
+// be visible.
+func TestTailBytesIsClampedOnALargeLog(t *testing.T) {
+	h, _ := newCommandHarness(t)
+	grantPerm(t, h, "conn1", store.PermRead, store.DecisionAllow)
+	grantCommand(t, h, "conn1", store.DecisionAllow)
+
+	// More than maxTailBytes of output, so a clamp is observable.
+	cmd := `for /L %i in (1,1,2000) do @echo 0123456789012345678901234567890123456789012345678901234567890123456789`
+	if os.PathSeparator != '\\' {
+		cmd = `i=0; while [ $i -lt 2000 ]; do echo 0123456789012345678901234567890123456789012345678901234567890123456789; i=$((i+1)); done`
+	}
+	res := call(t, h.client, "run_command", map[string]any{"project": "proj", "command": cmd})
+	jobID := fmt.Sprint(payload(t, res)["job_id"])
+
+	st := call(t, h.client, "command_status", map[string]any{
+		"job_id": jobID, "tail_bytes": 1 << 30,
+	})
+	out := fmt.Sprint(payload(t, st)["stdout"])
+	if len(out) > maxTailBytes+4096 {
+		t.Errorf("a tail_bytes of 1 GiB returned %d bytes, past the %d ceiling",
+			len(out), maxTailBytes)
+	}
+	if len(out) < 1024 {
+		t.Fatalf("the command produced only %d bytes, so the clamp cannot be seen", len(out))
+	}
+}
+
+// shellArgv's own NUL guard is what stops a NUL reaching the process, so it is
+// tested directly rather than through the handler that has a second check.
+func TestShellArgvRefusesANulByte(t *testing.T) {
+	for _, c := range []string{"echo\x00hi", "\x00", "go test\x00"} {
+		if _, err := shellArgv(c); err == nil {
+			t.Errorf("shellArgv(%q) accepted a NUL byte", c)
+		}
+	}
+	if _, err := shellArgv("go test ./..."); err != nil {
+		t.Errorf("shellArgv rejected an ordinary command: %v", err)
+	}
+}
+
+func TestShellArgvRefusesAnEmptyCommand(t *testing.T) {
+	for _, c := range []string{"", "   ", "\t\n"} {
+		if _, err := shellArgv(c); err == nil {
+			t.Errorf("shellArgv(%q) accepted an empty command", c)
 		}
 	}
 }

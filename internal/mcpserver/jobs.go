@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -140,6 +141,10 @@ func (j *runningJob) ended() bool {
 type jobRegistry struct {
 	mu   sync.Mutex
 	jobs map[string]*runningJob
+	// starting counts the jobs being built right now. A job is published only
+	// once it is complete, so without this count two concurrent starts would
+	// both see room for the last slot.
+	starting int
 }
 
 func newJobRegistry() *jobRegistry {
@@ -189,6 +194,9 @@ func (s *Server) startJob(ctx context.Context, opts startOptions) (*runningJob, 
 		return nil, err
 	}
 
+	// The slot is reserved before the process starts, so two concurrent calls
+	// cannot both see room for one job. A reservation is a count, not a job:
+	// nothing is published until the job is complete.
 	s.jobs.mu.Lock()
 	perConn := 0
 	for _, j := range s.jobs.jobs {
@@ -197,16 +205,27 @@ func (s *Server) startJob(ctx context.Context, opts startOptions) (*runningJob, 
 		}
 	}
 	total := len(s.jobs.jobs)
+	pendingStarts := s.jobs.starting
 	switch {
-	case perConn >= maxJobsPerConnection:
+	case perConn+pendingStarts >= maxJobsPerConnection:
 		s.jobs.mu.Unlock()
 		return nil, fmt.Errorf("%w: this connection already has %d running",
 			errJobLimit, perConn)
-	case total >= maxJobsGlobal:
+	case total+pendingStarts >= maxJobsGlobal:
 		s.jobs.mu.Unlock()
 		return nil, fmt.Errorf("%w: the bridge already has %d running",
 			errJobLimit, total)
 	}
+	s.jobs.starting++
+	s.jobs.mu.Unlock()
+
+	// releaseSlot gives back the reservation taken above.
+	releaseSlot := func() {
+		s.jobs.mu.Lock()
+		s.jobs.starting--
+		s.jobs.mu.Unlock()
+	}
+
 	stdoutPath, stderrPath := runLogPaths(s.cfg.DataDir, id)
 	job := &runningJob{
 		id:        id,
@@ -218,14 +237,6 @@ func (s *Server) startJob(ctx context.Context, opts startOptions) (*runningJob, 
 		risk:      opts.Risk,
 		startedAt: time.Now(),
 		done:      make(chan struct{}),
-	}
-	s.jobs.jobs[id] = job
-	s.jobs.mu.Unlock()
-
-	release := func() {
-		s.jobs.mu.Lock()
-		delete(s.jobs.jobs, id)
-		s.jobs.mu.Unlock()
 	}
 
 	// The row is written before the process starts, so a command that cannot
@@ -242,25 +253,23 @@ func (s *Server) startJob(ctx context.Context, opts startOptions) (*runningJob, 
 		LogPath:      stdoutPath,
 		StartedAt:    job.startedAt.Unix(),
 	}); err != nil {
-		release()
+		releaseSlot()
 		return nil, fmt.Errorf("the command could not be recorded: %w", err)
 	}
 
 	out, err := openRingLog(stdoutPath, maxRunLogBytes)
 	if err != nil {
 		_ = s.store.FinishJob(ctx, id, store.JobFailed, nil)
-		release()
+		releaseSlot()
 		return nil, fmt.Errorf("the command's output could not be captured: %w", err)
 	}
 	errFile, err := openRingLog(stderrPath, maxRunLogBytes)
 	if err != nil {
 		_ = out.Close()
 		_ = s.store.FinishJob(ctx, id, store.JobFailed, nil)
-		release()
+		releaseSlot()
 		return nil, fmt.Errorf("the command's output could not be captured: %w", err)
 	}
-	job.stdout = out
-	job.stderr = errFile
 
 	tree, err := proc.Start(opts.Argv, proc.Options{
 		Dir: opts.Dir,
@@ -274,10 +283,21 @@ func (s *Server) startJob(ctx context.Context, opts startOptions) (*runningJob, 
 		_ = out.Close()
 		_ = errFile.Close()
 		_ = s.store.FinishJob(ctx, id, store.JobFailed, nil)
-		release()
+		releaseSlot()
 		return nil, fmt.Errorf("the command could not be started: %w", err)
 	}
+
+	// Every field is set before the job is published. Publishing a job whose
+	// tree was still nil made a concurrent stop — a panel revocation, or
+	// shutdown — dereference nil and take the whole process down with it.
+	job.stdout = out
+	job.stderr = errFile
 	job.tree = tree
+
+	s.jobs.mu.Lock()
+	s.jobs.starting--
+	s.jobs.jobs[id] = job
+	s.jobs.mu.Unlock()
 
 	go s.supervise(job)
 	return job, nil
@@ -344,7 +364,12 @@ func (s *Server) supervise(job *runningJob) {
 	if code >= 0 {
 		exit = &code
 	}
-	_ = s.store.FinishJob(ctx, job.id, status, exit)
+	if err := s.store.FinishJob(ctx, job.id, status, exit); err != nil {
+		// The row would stay "running" for a job that has ended, and the next
+		// start would mark it lost. That is worth saying out loud rather than
+		// leaving the panel to show a command that is not there.
+		slog.Warn("a finished job could not be recorded", "job", job.id, "status", status, "err", err)
+	}
 
 	s.jobs.mu.Lock()
 	delete(s.jobs.jobs, job.id)
@@ -433,10 +458,15 @@ func (s *Server) stopAllJobs() {
 	for _, j := range jobs {
 		j.requestStop("the bridge is shutting down")
 	}
+	// Each job is waited for in turn. One that does not end within the window
+	// is named rather than passed over: its row would otherwise stay
+	// "running" until the next start marks it lost, and the panel would show
+	// a command that is not there.
 	for _, j := range jobs {
 		select {
 		case <-j.done:
 		case <-time.After(5 * time.Second):
+			slog.Warn("a command did not end before shutdown", "job", j.id, "command", j.command)
 		}
 	}
 }
@@ -495,7 +525,13 @@ func (s *Server) buildJobReport(j *runningJob, tailBytes int64) jobReport {
 
 	if j.ended() {
 		rep.Status = store.JobExited
-		if j.stoppedReason() != "" || j.exitCode < 0 {
+		switch {
+		case j.timedOut():
+			// The lifetime ceiling or the output ceiling ended it. The row
+			// says timed_out, and a tool that said "stopped" would make the
+			// model think the owner stopped it.
+			rep.Status = store.JobTimedOut
+		case j.stoppedReason() != "" || j.exitCode < 0:
 			rep.Status = store.JobStopped
 		}
 		if j.exitCode >= 0 {
@@ -593,6 +629,10 @@ func minimalCommandEnv() []string {
 	env := []string{
 		"PATH=" + safePath(),
 		"LC_ALL=C",
+		// Stops cmd.exe resolving a command name from the working directory,
+		// which is chosen by the model and is often a cloned repository. It
+		// is harmless on POSIX, where no shell reads it.
+		noCwdLookup,
 	}
 	for _, k := range []string{
 		"SYSTEMROOT", "SystemRoot", "COMSPEC", "TEMP", "TMP", "TMPDIR",
@@ -656,6 +696,17 @@ func shellArgv(command string) ([]string, error) {
 	}
 	return []string{"/bin/sh", "-c", trimmed}, nil
 }
+
+// noCwdLookup is what stops cmd.exe resolving a command name from the working
+// directory before it searches PATH.
+//
+// By default cmd.exe looks in the current directory first, and the current
+// directory is chosen by the model and is often a cloned repository. A
+// `go.bat` sitting in a repository would then run instead of the toolchain,
+// while the approval card said "go test ./..." and classified it safe. The
+// variable is read by cmd.exe itself, so it has to be in the command's own
+// environment.
+const noCwdLookup = "NoDefaultCurrentDirectoryInExePath=1"
 
 // StopJob ends a command and its whole process tree, and returns once they
 // are gone. It is what the panel's stop button calls, so the panel does not

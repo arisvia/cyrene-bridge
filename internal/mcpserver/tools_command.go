@@ -37,7 +37,13 @@ const resultReserve = 3 * time.Second
 
 // maxCommandBytes bounds a command string. A longer one is not a command a
 // person wrote; it is a way to make the card unreadable.
-const maxCommandBytes = 8 << 10
+//
+// It is below cmd.exe's own 8191-character limit on purpose, with room for the
+// `cmd /d /c ` prefix the shell adds. At 8192 a command passed this check and
+// was then refused by the shell with "The command line is too long", so the
+// model was told its command had failed when in fact it was too long to run —
+// a job was created and ended immediately for nothing.
+const maxCommandBytes = 8100
 
 func (s *Server) registerCommandTools() {
 	mcp.AddTool(s.mcp, &mcp.Tool{

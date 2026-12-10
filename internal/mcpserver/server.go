@@ -238,6 +238,12 @@ func (s *Server) describeWorkspace(ctx context.Context, ws *store.Workspace, p s
 	if fileExists(filepath.Join(ws.Path, ".agents")) {
 		r.AgentRules = append(r.AgentRules, ".agents/")
 	}
+	// The task names run_task can be called with. The tool description tells
+	// the model to look here, so an empty list here means the model has no way
+	// to learn the names.
+	if tasks, err := s.store.GetTasks(ctx, ws.ID); err == nil {
+		r.AvailableTask = store.TaskNames(tasks)
+	}
 	// git details are best effort: a workspace need not be a repository.
 	if out, err := runGit(ctx, ws.Path, "rev-parse", "--abbrev-ref", "HEAD"); err == nil {
 		r.Branch = strings.TrimSpace(out)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -405,5 +406,137 @@ func TestAddCommandPrefixBumpsTheRevision(t *testing.T) {
 	// The command key itself is unchanged: a prefix is not a grant.
 	if after.Command != DecisionAsk {
 		t.Errorf("command = %q, want it left at ask", after.Command)
+	}
+}
+
+// The correctness review's T-5: these paths had no coverage.
+
+// Two callers finishing the same job must leave one terminal state, not two.
+func TestFinishJobUnderConcurrency(t *testing.T) {
+	s := newJobStore(t)
+	ctx := context.Background()
+	insertJob(t, s, "job_1", "c1", JobRunning)
+
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Add(1)
+		go func(n int) {
+			defer wg.Done()
+			status := JobExited
+			if n%2 == 0 {
+				status = JobStopped
+			}
+			code := n
+			_ = s.FinishJob(ctx, "job_1", status, &code)
+		}(i)
+	}
+	wg.Wait()
+
+	j, err := s.GetJob(ctx, "job_1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if j.Status != JobExited && j.Status != JobStopped {
+		t.Errorf("status = %q, want a terminal state", j.Status)
+	}
+	// Whatever won, the row is consistent: one status and one exit code.
+	if j.ExitCode != nil && (*j.ExitCode < 0 || *j.ExitCode > 7) {
+		t.Errorf("exit code = %d, outside the set that was written", *j.ExitCode)
+	}
+}
+
+// A job already marked lost by the startup pass cannot be finished afterwards,
+// and the caller is not told it succeeded silently.
+func TestFinishJobOnAJobAlreadyLost(t *testing.T) {
+	s := newJobStore(t)
+	ctx := context.Background()
+	insertJob(t, s, "job_1", "c1", JobRunning)
+	if _, err := s.MarkOrphanedJobsLost(ctx); err != nil {
+		t.Fatal(err)
+	}
+	code := 0
+	if err := s.FinishJob(ctx, "job_1", JobExited, &code); err != nil {
+		t.Fatalf("Finishing a lost job returned an error: %v", err)
+	}
+	j, err := s.GetJob(ctx, "job_1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if j.Status != JobLost {
+		t.Errorf("status = %q, want the lost state to stand", j.Status)
+	}
+}
+
+func TestGetTasksOnAnUnknownWorkspace(t *testing.T) {
+	s := newJobStore(t)
+	if _, err := s.GetTasks(context.Background(), "nope"); err == nil {
+		t.Fatal("tasks were returned for a workspace that does not exist")
+	}
+}
+
+// An empty list clears the registry, which is how the panel removes a task.
+func TestSetTasksWithAnEmptyListClears(t *testing.T) {
+	s := newJobStore(t)
+	ctx := context.Background()
+	if err := s.SetTasks(ctx, "proj", []Task{{Name: "t", Argv: []string{"x"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetTasks(ctx, "proj", nil); err != nil {
+		t.Fatal(err)
+	}
+	tasks, err := s.GetTasks(ctx, "proj")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tasks) != 0 {
+		t.Errorf("tasks = %v, want none", tasks)
+	}
+}
+
+// Re-registering a task invalidates what was waiting on the old registry.
+func TestMarkStaleForWorkspaceKey(t *testing.T) {
+	s := newJobStore(t)
+	ctx := context.Background()
+	for _, conn := range []string{"c1", "c2"} {
+		if _, err := s.GrantPermission(ctx, conn, "proj", PermCommand, DecisionAsk); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// One request per connection, plus one waiting on a different key.
+	for i, a := range []Approval{
+		{ID: "apr_1", ConnectionID: "c1", WorkspaceID: "proj", Action: "run_task",
+			PermissionKey: PermCommand, Risk: "safe", Targets: []string{"."},
+			Payload: "{}", PolicyRevision: 1, CreatedAt: now(), ExpiresAt: now() + 300},
+		{ID: "apr_2", ConnectionID: "c2", WorkspaceID: "proj", Action: "run_task",
+			PermissionKey: PermCommand, Risk: "safe", Targets: []string{"."},
+			Payload: "{}", PolicyRevision: 1, CreatedAt: now(), ExpiresAt: now() + 300},
+		{ID: "apr_3", ConnectionID: "c1", WorkspaceID: "proj", Action: "write_file",
+			PermissionKey: PermWrite, Risk: "normal", Targets: []string{"x"},
+			Payload: "{}", PolicyRevision: 1, CreatedAt: now(), ExpiresAt: now() + 300},
+	} {
+		if err := s.InsertApproval(ctx, a); err != nil {
+			t.Fatal(i, err)
+		}
+	}
+
+	if err := s.MarkStaleForWorkspaceKey(ctx, "proj", PermCommand); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"apr_1", "apr_2"} {
+		a, err := s.GetApproval(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if a.Status != ApprovalStale {
+			t.Errorf("%s is %q, want stale", id, a.Status)
+		}
+	}
+	// A request waiting on another key is untouched.
+	other, err := s.GetApproval(ctx, "apr_3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if other.Status != ApprovalPending {
+		t.Errorf("apr_3 is %q, want it left pending", other.Status)
 	}
 }

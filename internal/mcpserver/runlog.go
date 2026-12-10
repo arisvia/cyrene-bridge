@@ -106,7 +106,11 @@ func (r *ringLog) Finalize() error {
 	}
 	size := info.Size()
 	if size <= r.limit {
-		return nil
+		// Nothing to cut, but the handle is still released: the command has
+		// ended, and a log left open keeps the file locked on Windows, which
+		// is what made the cleanup of a finished job's log fail.
+		r.closed = true
+		return r.f.Close()
 	}
 	if _, err := r.f.Seek(size-r.limit, io.SeekStart); err != nil {
 		return err
@@ -124,7 +128,18 @@ func (r *ringLog) Finalize() error {
 		_ = os.Remove(tmp)
 		return err
 	}
-	if err := os.Rename(tmp, r.path); err != nil {
+	// The command has ended by the time this runs, so the write handle is no
+	// longer needed. It has to be closed before the file is replaced: on
+	// Windows a file cannot be replaced while any handle to it is open
+	// without delete sharing, and this one was not opened with it. Measured:
+	// with the handle open, both Rename and Remove fail, and the cut silently
+	// does not happen — leaving the log unbounded on disk.
+	r.closed = true
+	if err := r.f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := replaceFile(tmp, r.path); err != nil {
 		_ = os.Remove(tmp)
 		return err
 	}
@@ -144,7 +159,8 @@ func (r *ringLog) Dropped() int64 {
 // A file that is shorter than n is returned whole, so a caller never has to
 // know how much there is before asking for a tail.
 func readTail(path string, n int64) (string, int64, error) {
-	f, err := os.Open(path)
+	// Opened with delete sharing, so a reader cannot make the final cut fail.
+	f, err := openSharedForRead(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return "", 0, nil

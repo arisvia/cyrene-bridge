@@ -23,12 +23,17 @@ func TestGoTestIsStoppedCleanlyWithNothingLeftBehind(t *testing.T) {
 	if testing.Short() {
 		t.Skip("compiles and runs a real module; skipped in short mode")
 	}
+	// The Go toolchain is a build prerequisite for this repository — `go test`
+	// is running it — so its absence is a failure rather than a reason to skip.
+	// Skipping here would let the acceptance criterion pass silently in an
+	// environment that never exercised it.
+	//
 	// The command is run through a shell, so it names `go` and lets the shell
 	// find it on PATH. Passing an absolute path would put a space-bearing path
 	// into a shell string, which cmd.exe splits unless it is quoted — a
 	// fragility of the shell rather than of the bridge.
 	if _, err := exec.LookPath("go"); err != nil {
-		t.Skip("go is not on PATH")
+		t.Fatalf("go is not on PATH, so the acceptance criterion cannot be exercised: %v", err)
 	}
 
 	h, _ := newCommandHarness(t)
@@ -194,32 +199,64 @@ func stillWriting(t *testing.T, path string, within time.Duration) bool {
 	return true
 }
 
-func processAlive(pid int) bool {
-	out, err := exec.Command("tasklist", "/fi", fmt.Sprintf("PID eq %d", pid), "/fo", "csv", "/nh").Output()
-	if err != nil {
-		return false
-	}
-	return !strings.Contains(string(out), "INFO: No tasks")
+// buildProcessNames are the processes a go test run leaves behind: the go tool
+// itself, the compiler and linker it drives, and the test binaries.
+var buildProcessNames = map[string]bool{
+	"go": true, "compile": true, "link": true, "vet": true, "accmod.test": true,
 }
 
-// countBuildProcesses counts the processes a go test run leaves behind: the go
-// tool itself, the compiler and linker it drives, and the test binaries.
+// countBuildProcesses counts the processes a go test run leaves behind.
+//
+// It reads the process table rather than shelling out to tasklist, so it works
+// on every platform and does not silently return 0 when an external command
+// is missing — which would make "nothing was left behind" always true.
 func countBuildProcesses() int {
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		// Not Linux: fall back to the platform's own listing.
+		return countBuildProcessesFallback()
+	}
+	n := 0
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		if _, err := strconv.Atoi(e.Name()); err != nil {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join("/proc", e.Name(), "comm"))
+		if err != nil {
+			continue
+		}
+		name := strings.TrimSuffix(strings.TrimSpace(string(raw)), ".exe")
+		if buildProcessNames[name] {
+			n++
+		}
+	}
+	return n
+}
+
+func countBuildProcessesFallback() int {
 	out, err := exec.Command("tasklist", "/fo", "csv", "/nh").Output()
 	if err != nil {
-		return 0
+		// The listing is unavailable, so the count cannot be trusted. Reporting
+		// a failure is better than reporting zero, which would make the
+		// "nothing was left behind" assertion pass whatever happened.
+		panic("the process list could not be read: " + err.Error())
 	}
 	n := 0
 	for _, line := range strings.Split(string(out), "\n") {
 		line = strings.ToLower(strings.TrimSpace(line))
-		if line == "" {
+		if line == "" || !strings.HasPrefix(line, `"`) {
 			continue
 		}
-		for _, name := range []string{"go.exe", "compile.exe", "link.exe", "vet.exe", "accmod.test.exe"} {
-			if strings.HasPrefix(line, `"`+name+`"`) {
-				n++
-				break
-			}
+		end := strings.Index(line[1:], `"`)
+		if end < 0 {
+			continue
+		}
+		name := strings.TrimSuffix(line[1:1+end], ".exe")
+		if buildProcessNames[name] {
+			n++
 		}
 	}
 	return n
