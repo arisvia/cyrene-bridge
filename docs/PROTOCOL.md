@@ -286,3 +286,4 @@ Cyrene Bridge 把这个助手接到用户本机的项目目录、源代码、文
 | Inspector CLI 在非交互环境下无法自己走 OAuth | 先用 `scripts/dev-token.mjs` 走配对流程拿令牌，再用 `--header "Authorization: Bearer …"` 注入 |
 | 配对轮询 `?pair=<码>` 成为无鉴权入口 | 按真实客户端 IP 限速（每分钟 40 次），与 `/oauth/authorize` 的配额分开计数 |
 | `url.Parse` 会放行路径里的反斜杠与控制字符 | 白名单校验前先拒绝 `\`、空格与控制字符，避免服务端与浏览器对回调地址理解不一致 |
+| 平台发的 `state` 远超自设的长度上限 | RFC 6749 没有规定 `state` 长度。实测 Gemini 的 `state` **超过 512 字节**，最初的 512 上限会让 `/oauth/authorize` 直接返回 `invalid_request: state is too long`，表现是 Gemini 网页端连不上、停在中文错误页。真实上限放宽到 8 KiB（仍远低于服务器 `MaxHeaderBytes` 的 64 KiB），并对超过 1 KiB 的 `state` 记一条 `long state accepted` 日志，让上限来自实测而不是猜测。**教训：平台会发来的字段长度不要凭直觉设限，先实测。** |

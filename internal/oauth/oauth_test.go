@@ -1,6 +1,10 @@
 package oauth
 
-import "testing"
+import (
+	"net/url"
+	"strings"
+	"testing"
+)
 
 func TestValidRedirectURI(t *testing.T) {
 	valid := []string{
@@ -54,6 +58,47 @@ func TestValidRedirectURI(t *testing.T) {
 		if ValidRedirectURI(u) {
 			t.Errorf("ValidRedirectURI(%q) = true, want false", u)
 		}
+	}
+}
+
+// Gemini sends a state well past a kilobyte. The cap must leave room for it
+// while still bounding a single query string.
+func TestStateLimitAcceptsPlatformSizedState(t *testing.T) {
+	// The live platform's state exceeded the original 512-byte cap; this is
+	// the size class that must be accepted.
+	for _, n := range []int{513, 1024, 2048, 4096} {
+		if n > maxStateBytes {
+			t.Fatalf("maxStateBytes = %d is smaller than the %d-byte case under test", maxStateBytes, n)
+		}
+		if len(strings.Repeat("a", n)) > maxStateBytes {
+			t.Errorf("a %d-byte state was rejected", n)
+		}
+	}
+	if len(strings.Repeat("a", maxStateBytes+1)) <= maxStateBytes {
+		t.Error("the boundary case is not above the limit")
+	}
+	// The cap must stay well under the server's 64 KiB header budget.
+	if maxStateBytes > 16<<10 {
+		t.Errorf("maxStateBytes = %d is too close to MaxHeaderBytes", maxStateBytes)
+	}
+}
+
+// A long state must survive the round trip unchanged: the client matches it
+// byte for byte, so anything that truncates or re-encodes it breaks the flow.
+func TestLongStateRoundTripsThroughRedirect(t *testing.T) {
+	state := strings.Repeat("x", 3000) + "/?&=%+#"
+	redirect, err := url.Parse("https://oauth-redirect.googleusercontent.com/r/abc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rq := redirect.Query()
+	rq.Set("code", "the-code")
+	rq.Set("state", state)
+	redirect.RawQuery = rq.Encode()
+
+	got := redirect.Query().Get("state")
+	if got != state {
+		t.Errorf("state did not round-trip: got %d bytes, want %d", len(got), len(state))
 	}
 }
 

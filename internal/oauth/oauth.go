@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"html"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
@@ -41,6 +42,14 @@ const (
 	maxPending       = 16
 	scopeBridge      = "bridge"
 	pairingCodeBytes = 24
+
+	// maxStateBytes bounds the opaque state the platform echoes back through the
+	// authorization request. RFC 6749 leaves its length undefined, and Gemini
+	// sends one well past a kilobyte, so the cap exists only to keep a single
+	// query string from being used to fill the pending table — the whole
+	// request is already bounded by the server's MaxHeaderBytes (64 KiB).
+	// Measured against the live platform on 2026-12-10; see docs/PROTOCOL.md §7.
+	maxStateBytes = 8 << 10
 )
 
 // Server is the OAuth authorization server.
@@ -568,9 +577,15 @@ func (s *Server) HandleAuthorize(w http.ResponseWriter, r *http.Request) {
 		writeAuthorizeError(w, http.StatusBadRequest, "invalid_target", "resource must be "+s.cfg.Resource)
 		return
 	}
-	if len(params.State) > 512 {
+	if len(params.State) > maxStateBytes {
+		slog.Warn("oversized state rejected", "bytes", len(params.State), "limit", maxStateBytes)
 		writeAuthorizeError(w, http.StatusBadRequest, "invalid_request", "state is too long")
 		return
+	}
+	if len(params.State) > 1024 {
+		// Not an error: record what the platform actually sends so the limit
+		// above is measured rather than guessed.
+		slog.Info("long state accepted", "bytes", len(params.State))
 	}
 
 	ip, _ := util.ClientIP(r)
