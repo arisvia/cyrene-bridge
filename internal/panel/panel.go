@@ -42,6 +42,13 @@ type JobControl interface {
 	// StopJob ends a command and its whole process tree, and returns once
 	// they are gone.
 	StopJob(id, reason string) error
+	// StopJobsForConnection ends every command one connection is running, and
+	// returns how many it ended. A connection whose identity was revoked must
+	// not keep a build running on the owner's machine.
+	StopJobsForConnection(connectionID, reason string) int
+	// StopJobsForWorkspace ends every command running in one workspace for one
+	// connection, and returns how many it ended.
+	StopJobsForWorkspace(connectionID, workspaceID, reason string) int
 	// JobLogTail returns the end of a job's two streams and their full sizes.
 	JobLogTail(id string, tailBytes int64) (stdout, stderr string, outSize, errSize int64, err error)
 }
@@ -88,6 +95,11 @@ func (p *Server) Register(mux *http.ServeMux) {
 	// changing them is a policy change.
 	mux.HandleFunc("GET /api/tasks", p.requireSession(p.handleTasks))
 	mux.HandleFunc("POST /api/tasks", p.requireSession(p.handleSetTasks))
+	// The command prefixes the owner allowed through "allow similar". They
+	// are a standing exemption from the approval card, so they must be
+	// visible and removable from the same place that granted them.
+	mux.HandleFunc("GET /api/prefixes", p.requireSession(p.handlePrefixes))
+	mux.HandleFunc("POST /api/prefixes/remove", p.requireSession(p.handleRemovePrefix))
 }
 
 // local rejects anything that did not really originate on this machine.
@@ -494,10 +506,19 @@ func (p *Server) handleRevoke(w http.ResponseWriter, r *http.Request) {
 			"the grant was revoked but its pending requests could not be invalidated")
 		return
 	}
+	// A command the connection had already started keeps running after the
+	// grant is gone, and the connection can no longer stop it: stop_command
+	// needs the permission it no longer has. Ending it here is what makes
+	// "revoked" mean the connection is no longer doing anything.
+	stopped := 0
+	if p.jobs != nil {
+		stopped = p.jobs.StopJobsForWorkspace(body.ConnectionID, body.WorkspaceID,
+			"the grant for this workspace was revoked")
+	}
 	p.events.Publish("policy_revoked", map[string]string{
 		"connection_id": body.ConnectionID, "workspace_id": body.WorkspaceID,
 	})
-	util.WriteJSON(w, http.StatusOK, map[string]any{"revoked": true})
+	util.WriteJSON(w, http.StatusOK, map[string]any{"revoked": true, "jobs_stopped": stopped})
 }
 
 // -------------------------------------------------------------- workspaces
@@ -546,8 +567,14 @@ func (p *Server) handleRevokeConnection(w http.ResponseWriter, r *http.Request) 
 		fail(w, http.StatusInternalServerError, "unavailable", "the connection was revoked but its pending requests could not be invalidated")
 		return
 	}
+	// A revoked connection must not leave a command running. Its tokens are
+	// gone, so it cannot even be told to stop what it started.
+	stopped := 0
+	if p.jobs != nil {
+		stopped = p.jobs.StopJobsForConnection(body.ConnectionID, "the connection was revoked")
+	}
 	p.events.Publish("connection_revoked", map[string]string{"connection_id": body.ConnectionID})
-	util.WriteJSON(w, http.StatusOK, map[string]any{"revoked": true})
+	util.WriteJSON(w, http.StatusOK, map[string]any{"revoked": true, "jobs_stopped": stopped})
 }
 
 // --------------------------------------------------------------- approvals
@@ -849,4 +876,56 @@ func (p *Server) handleSetTasks(w http.ResponseWriter, r *http.Request) {
 	}
 	p.events.Publish("tasks", map[string]string{"workspace_id": body.WorkspaceID})
 	util.WriteJSON(w, http.StatusOK, map[string]any{"saved": true, "count": len(body.Tasks)})
+}
+
+// ----------------------------------------------------------------- prefixes
+
+func (p *Server) handlePrefixes(w http.ResponseWriter, r *http.Request) {
+	conn := strings.TrimSpace(r.URL.Query().Get("connection_id"))
+	ws := strings.TrimSpace(r.URL.Query().Get("workspace_id"))
+	if conn == "" || ws == "" {
+		fail(w, http.StatusBadRequest, "bad_request", "connection_id and workspace_id are required")
+		return
+	}
+	list, err := p.store.CommandPrefixes(r.Context(), conn, ws)
+	if err != nil {
+		fail(w, http.StatusInternalServerError, "unavailable", "the allowed prefixes could not be read")
+		return
+	}
+	if list == nil {
+		list = []string{}
+	}
+	util.WriteJSON(w, http.StatusOK, map[string]any{"prefixes": list})
+}
+
+func (p *Server) handleRemovePrefix(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ConnectionID string `json:"connection_id"`
+		WorkspaceID  string `json:"workspace_id"`
+		Prefix       string `json:"prefix"`
+	}
+	if !decode(w, r, &body) {
+		return
+	}
+	if body.ConnectionID == "" || body.WorkspaceID == "" || body.Prefix == "" {
+		fail(w, http.StatusBadRequest, "bad_request",
+			"connection_id, workspace_id and prefix are required")
+		return
+	}
+	if err := p.store.RemoveCommandPrefix(r.Context(), body.ConnectionID,
+		body.WorkspaceID, body.Prefix); err != nil {
+		fail(w, http.StatusNotFound, "unknown_prefix", "that prefix is not allowed")
+		return
+	}
+	// Removing a prefix changes what a waiting request would be decided
+	// against, so what is pending is invalidated.
+	if err := p.store.MarkStale(r.Context(), body.ConnectionID, body.WorkspaceID, store.PermCommand); err != nil {
+		fail(w, http.StatusInternalServerError, "unavailable",
+			"the prefix was removed but pending requests could not be invalidated")
+		return
+	}
+	p.events.Publish("prefix_removed", map[string]string{
+		"connection_id": body.ConnectionID, "workspace_id": body.WorkspaceID,
+	})
+	util.WriteJSON(w, http.StatusOK, map[string]any{"removed": true})
 }

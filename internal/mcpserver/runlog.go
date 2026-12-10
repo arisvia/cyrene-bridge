@@ -8,91 +8,77 @@ import (
 	"time"
 )
 
-// ringFile is an append-only file that keeps only the last limit bytes.
+// A job's output is unbounded, and the model does not read it until it asks.
+// It cannot be kept in memory, and it cannot be left to grow on disk either: a
+// build that prints a gigabyte would fill the disk the bridge's own database
+// lives on.
 //
-// A command's output is unbounded and the model does not read it until it asks,
-// so the log cannot be kept in memory and cannot be left to grow on disk
-// either: a build that prints a gigabyte would otherwise fill the disk the
-// bridge's own database lives on. Compaction rewrites the file from its tail,
-// which is amortised O(1) per byte because it only runs once the file is twice
-// the limit.
-type ringFile struct {
+// The command writes to the file handle directly rather than through a pipe,
+// because a pipe would make the wait depend on every process that inherited
+// it (see internal/proc Options). That rules out intercepting writes to
+// compact them, so the bound is enforced in two places instead:
+//
+//   - while the command runs, a size check ends a job whose output has passed
+//     the hard ceiling. A command printing that much is not producing output a
+//     model can use, and killing it is reported as such.
+//   - once it has ended, the file is cut down to the ring size. The cut is
+//     written to a temporary file and renamed over the original, so a reader
+//     sees either the whole old file or the whole new one, never a torn tail.
+
+// ringLog is one stream of a job's output.
+type ringLog struct {
 	mu    sync.Mutex
 	path  string
 	f     *os.File
-	size  int64
 	limit int64
-	// dropped counts what compaction threw away, so a reader can be told the
+	// dropped counts what the final cut discarded, so a reader can be told the
 	// log is partial rather than reading a truncated tail as the whole output.
 	dropped int64
 	closed  bool
 }
 
-// openRingFile creates path, truncating anything already there.
-func openRingFile(path string, limit int64) (*ringFile, error) {
+// openRingLog creates path, truncating anything already there.
+func openRingLog(path string, limit int64) (*ringLog, error) {
 	if limit <= 0 {
 		limit = 64 << 10
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, err
 	}
+	// The mode is advisory on Windows; restrictToCurrentUser below is what
+	// actually narrows the ACL, the same way the database and the panel
+	// secrets are narrowed.
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
 	if err != nil {
 		return nil, err
 	}
-	return &ringFile{path: path, f: f, limit: limit}, nil
+	if err := restrictToCurrentUser(path); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return &ringLog{path: path, f: f, limit: limit}, nil
 }
 
-func (r *ringFile) Write(p []byte) (int, error) {
+// File returns the handle the command writes to. The command owns its own
+// offset; nothing here seeks it.
+func (r *ringLog) File() *os.File { return r.f }
+
+// Size reports how many bytes the command has written.
+func (r *ringLog) Size() int64 {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.closed {
-		// A command that keeps writing after its log was closed is not an
-		// error: the process is being torn down and its output no longer
-		// matters. Reporting an error here would make the tree's wait fail.
-		return len(p), nil
+	if r.f == nil {
+		return 0
 	}
-	n, err := r.f.Write(p)
-	r.size += int64(n)
+	info, err := r.f.Stat()
 	if err != nil {
-		return n, err
+		return 0
 	}
-	if r.size > 2*r.limit {
-		r.compactLocked()
-	}
-	return n, nil
+	return info.Size()
 }
 
-// compactLocked keeps the last limit bytes and discards the rest.
-func (r *ringFile) compactLocked() {
-	keep := r.limit
-	if r.size <= keep {
-		return
-	}
-	if _, err := r.f.Seek(r.size-keep, io.SeekStart); err != nil {
-		return
-	}
-	buf := make([]byte, keep)
-	n, err := io.ReadFull(r.f, buf)
-	if err != nil && n == 0 {
-		return
-	}
-	if err := r.f.Truncate(0); err != nil {
-		return
-	}
-	if _, err := r.f.Seek(0, io.SeekStart); err != nil {
-		return
-	}
-	if _, err := r.f.Write(buf[:n]); err != nil {
-		return
-	}
-	r.dropped += r.size - int64(n)
-	r.size = int64(n)
-}
-
-// Close releases the file. It is safe to call twice and while a command is
-// still writing.
-func (r *ringFile) Close() error {
+// Close releases the handle. It is safe to call twice.
+func (r *ringLog) Close() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.closed {
@@ -102,8 +88,52 @@ func (r *ringFile) Close() error {
 	return r.f.Close()
 }
 
-// Dropped reports how many bytes compaction discarded.
-func (r *ringFile) Dropped() int64 {
+// Finalize cuts the file down to the ring size, once the command has ended.
+//
+// The cut is written to a temporary file and renamed over the original, so a
+// reader that is reading the tail at this moment sees one whole version or the
+// other. Truncating and rewriting in place would let it read a file that is
+// half old and half new.
+func (r *ringLog) Finalize() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return nil
+	}
+	info, err := r.f.Stat()
+	if err != nil {
+		return err
+	}
+	size := info.Size()
+	if size <= r.limit {
+		return nil
+	}
+	if _, err := r.f.Seek(size-r.limit, io.SeekStart); err != nil {
+		return err
+	}
+	buf := make([]byte, r.limit)
+	n, err := io.ReadFull(r.f, buf)
+	if err != nil && n == 0 {
+		return err
+	}
+	tmp := r.path + ".cut"
+	if err := os.WriteFile(tmp, buf[:n], 0o600); err != nil {
+		return err
+	}
+	if err := restrictToCurrentUser(tmp); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, r.path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	r.dropped += size - int64(n)
+	return nil
+}
+
+// Dropped reports how many bytes the final cut discarded.
+func (r *ringLog) Dropped() int64 {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.dropped
@@ -152,12 +182,13 @@ func runLogPaths(dataDir, jobID string) (stdout, stderr string) {
 	return filepath.Join(dir, jobID+".out"), filepath.Join(dir, jobID+".err")
 }
 
-// removeRunLogs deletes a job's logs. A missing file is not an error.
-func removeRunLogs(dataDir, jobID string) {
-	stdout, stderr := runLogPaths(dataDir, jobID)
-	for _, p := range []string{stdout, stderr} {
-		_ = os.Remove(p)
-	}
+// CleanRunLogs removes a finished job's logs once they are past the retention
+// window, and returns how many files it removed.
+//
+// It is exported because the bridge's cleanup loop owns the schedule; the
+// mcpserver layer owns the files.
+func CleanRunLogs(dataDir string) (int, error) {
+	return cleanRunDir(dataDir, runLogMaxAgeDays)
 }
 
 // cleanRunDir removes log files older than maxAgeDays, so a workspace that ran

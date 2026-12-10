@@ -30,11 +30,24 @@ const (
 	// budget with room for the result to be assembled and returned.
 	defaultCommandTimeout = 30 * time.Second
 	// maxCommandTimeout is the longest foreground window a caller may ask for.
-	// Work that needs longer should be started with timeout 0 and collected
-	// through command_status, not held open inside a tool call.
+	// It is a window, not a limit on the command: work that needs longer is
+	// started in the background and collected through command_status.
 	maxCommandTimeout = 40 * time.Second
-	// maxRunLogBytes bounds each of a job's two log files.
+	// maxJobLifetime is the absolute ceiling on one command, foreground or
+	// background. Without it a command that never ends holds a concurrency
+	// slot forever, and three of them starve every other connection of the
+	// global slots. A job that reaches it is ended and reported as timed out,
+	// not as one the owner stopped.
+	maxJobLifetime = 30 * time.Minute
+	// maxRunLogBytes is the size each stream is cut down to once the command
+	// has ended.
 	maxRunLogBytes = 64 << 10
+	// maxRunLogHardBytes ends a command whose output has passed it. The
+	// command writes to the file directly, so the log cannot be compacted
+	// while it runs; a command printing this much is not producing output a
+	// model can use, and leaving it running would fill the disk the bridge's
+	// own database lives on.
+	maxRunLogHardBytes = 8 << 20
 	// maxTailBytes bounds what command_status hands back at once.
 	maxTailBytes = 32 << 10
 	// runLogMaxAgeDays is how long a finished job's logs are kept.
@@ -59,8 +72,8 @@ type runningJob struct {
 	risk    string
 
 	tree   *proc.Tree
-	stdout *ringFile
-	stderr *ringFile
+	stdout *ringLog
+	stderr *ringLog
 
 	startedAt time.Time
 
@@ -75,6 +88,9 @@ type runningJob struct {
 	// stopped is not reported as one that failed on its own.
 	stopMu     sync.Mutex
 	stopReason string
+	// exceededLifetime is set by the watchdog when the job ran past the
+	// lifetime ceiling. It is distinct from a stop the owner asked for.
+	exceededLifetime bool
 }
 
 func (j *runningJob) requestStop(reason string) {
@@ -90,6 +106,18 @@ func (j *runningJob) stoppedReason() string {
 	j.stopMu.Lock()
 	defer j.stopMu.Unlock()
 	return j.stopReason
+}
+
+func (j *runningJob) markTimedOut() {
+	j.stopMu.Lock()
+	j.exceededLifetime = true
+	j.stopMu.Unlock()
+}
+
+func (j *runningJob) timedOut() bool {
+	j.stopMu.Lock()
+	defer j.stopMu.Unlock()
+	return j.exceededLifetime
 }
 
 // ended reports whether the process has finished. It is the non-blocking form
@@ -218,13 +246,13 @@ func (s *Server) startJob(ctx context.Context, opts startOptions) (*runningJob, 
 		return nil, fmt.Errorf("the command could not be recorded: %w", err)
 	}
 
-	out, err := openRingFile(stdoutPath, maxRunLogBytes)
+	out, err := openRingLog(stdoutPath, maxRunLogBytes)
 	if err != nil {
 		_ = s.store.FinishJob(ctx, id, store.JobFailed, nil)
 		release()
 		return nil, fmt.Errorf("the command's output could not be captured: %w", err)
 	}
-	errFile, err := openRingFile(stderrPath, maxRunLogBytes)
+	errFile, err := openRingLog(stderrPath, maxRunLogBytes)
 	if err != nil {
 		_ = out.Close()
 		_ = s.store.FinishJob(ctx, id, store.JobFailed, nil)
@@ -235,10 +263,12 @@ func (s *Server) startJob(ctx context.Context, opts startOptions) (*runningJob, 
 	job.stderr = errFile
 
 	tree, err := proc.Start(opts.Argv, proc.Options{
-		Dir:    opts.Dir,
-		Env:    minimalCommandEnv(s.cfg.DataDir),
-		Stdout: out,
-		Stderr: errFile,
+		Dir: opts.Dir,
+		Env: minimalCommandEnv(),
+		// File handles, not writers: a pipe would make the wait depend on
+		// every descendant closing it (see internal/proc Options).
+		Stdout: out.File(),
+		Stderr: errFile.File(),
 	})
 	if err != nil {
 		_ = out.Close()
@@ -263,6 +293,27 @@ func (s *Server) supervise(job *runningJob) {
 	// A background context: this work must finish even though the tool call
 	// that started the job is long gone.
 	ctx := context.Background()
+
+	// A job has a lifetime ceiling as well as a foreground window. Without one
+	// a command that never ends holds a concurrency slot forever, and a
+	// connection that starts three of them starves every other connection of
+	// the global slots. The ceiling is enforced here rather than in the tool
+	// call, because a background job has no tool call left to enforce it.
+	watchdog := time.AfterFunc(maxJobLifetime, func() {
+		job.requestStop("it ran past the maximum lifetime")
+		job.markTimedOut()
+	})
+	defer watchdog.Stop()
+
+	// The command writes to its log files directly, so a log cannot be
+	// compacted while it runs. A command that has printed far past what a
+	// model could read is ended instead: leaving it running would fill the
+	// disk the bridge's own database lives on, and its output is already
+	// unusable.
+	stopOutput := make(chan struct{})
+	go s.watchOutput(job, stopOutput)
+	defer close(stopOutput)
+
 	code, waitErr := job.tree.Wait()
 	job.exitCode = code
 	job.waitErr = waitErr
@@ -271,11 +322,20 @@ func (s *Server) supervise(job *runningJob) {
 	// object is what kills anything still inside it, so a command that spawned
 	// a daemon would otherwise leave it running.
 	_ = job.tree.Release()
+
+	// The logs are cut down to the ring size now that the command has ended.
+	// This is done by rewriting rather than by intercepting writes, because
+	// the command wrote to the file handles directly.
+	_ = job.stdout.Finalize()
+	_ = job.stderr.Finalize()
 	_ = job.stdout.Close()
 	_ = job.stderr.Close()
 
 	status := store.JobExited
-	if job.stoppedReason() != "" || code < 0 {
+	switch {
+	case job.timedOut():
+		status = store.JobTimedOut
+	case job.stoppedReason() != "" || code < 0:
 		// A negative code means the process was ended by a signal rather than
 		// exiting on its own, which is not the same as "exited with -1".
 		status = store.JobStopped
@@ -296,6 +356,32 @@ func (s *Server) supervise(job *runningJob) {
 			"id": job.id, "status": status, "exit_code": code,
 			"connection_id": job.connID, "workspace_id": job.project,
 		})
+	}
+}
+
+// watchOutput ends a job whose output has passed the hard ceiling.
+//
+// It polls rather than hooking the write, because the command writes to the
+// file handle directly — that is what keeps the wait from depending on a
+// descendant closing a pipe. Polling a size every couple of seconds is enough:
+// the ceiling exists to stop a command filling the disk, not to bound a byte.
+func (s *Server) watchOutput(job *runningJob, stop <-chan struct{}) {
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-job.done:
+			return
+		case <-ticker.C:
+			size := job.stdout.Size() + job.stderr.Size()
+			if size > maxRunLogHardBytes {
+				job.requestStop("it printed far more than a command's output can usefully be")
+				job.markTimedOut()
+				return
+			}
+		}
 	}
 }
 
@@ -491,10 +577,21 @@ func (s *Server) waitForeground(ctx context.Context, job *runningJob, window tim
 // The bridge's own environment is deliberately not inherited: it can hold the
 // panel password, the DCR token and a Cloudflare API token, and a command that
 // prints its environment would hand all of them to the model.
-func minimalCommandEnv(dataDir string) []string {
+//
+// The state directory is deliberately not named either. It holds the panel
+// password in clear text, the HMAC key that signs a panel session, the token
+// hashes and every other connection's command output, and a command has no
+// legitimate reason to know where it is. Handing a command its path was a way
+// of offering all of it.
+//
+// HOME and USERPROFILE are passed because almost every build tool needs them
+// to find a module cache or a toolchain. What that opens is the user's own
+// home directory, which is the same thing the command could reach by
+// absolute path; the line this draws is between the user's files and the
+// bridge's own secrets.
+func minimalCommandEnv() []string {
 	env := []string{
-		"PATH=" + os.Getenv("PATH"),
-		"CYRENE_BRIDGE_STATE_DIR=" + dataDir,
+		"PATH=" + safePath(),
 		"LC_ALL=C",
 	}
 	for _, k := range []string{
@@ -507,6 +604,28 @@ func minimalCommandEnv(dataDir string) []string {
 		}
 	}
 	return env
+}
+
+// safePath is the bridge's PATH with relative entries removed.
+//
+// A relative entry resolves against the working directory, and the working
+// directory is chosen by the model. With one in PATH, a file planted in a
+// cloned repository — which the model can write with write_file, and which a
+// clone can already contain — would be found before the real tool and run in
+// place of it. Windows resolves the current directory before PATH regardless,
+// which is why commands go through the shell's own resolution only for names
+// the classifier has seen; see shellArgv.
+func safePath() string {
+	sep := string(os.PathListSeparator)
+	var kept []string
+	for _, entry := range strings.Split(os.Getenv("PATH"), sep) {
+		entry = strings.TrimSpace(entry)
+		if entry == "" || !filepath.IsAbs(entry) {
+			continue
+		}
+		kept = append(kept, entry)
+	}
+	return strings.Join(kept, sep)
 }
 
 // shellArgv turns a command string into an argument vector that runs it
@@ -563,3 +682,53 @@ func (s *Server) JobLogTail(id string, tailBytes int64) (stdout, stderr string, 
 // Close stops every running command. The bridge calls it at shutdown so a
 // command cannot outlive the process that started it.
 func (s *Server) Close() { s.stopAllJobs() }
+
+// StopJobsForConnection ends every command one connection is running, and
+// returns how many it ended.
+//
+// It is what the panel calls when a connection is revoked. The connection's
+// tokens are gone by then, so it cannot be told to stop what it started, and a
+// build left running would keep writing to the owner's files with nobody able
+// to reach it through the connection that owns it.
+func (s *Server) StopJobsForConnection(connectionID, reason string) int {
+	return s.stopJobsWhere(func(j *runningJob) bool { return j.connID == connectionID }, reason)
+}
+
+// StopJobsForWorkspace ends every command one connection is running in one
+// workspace, and returns how many it ended.
+func (s *Server) StopJobsForWorkspace(connectionID, workspaceID, reason string) int {
+	return s.stopJobsWhere(func(j *runningJob) bool {
+		return j.connID == connectionID && j.project == workspaceID
+	}, reason)
+}
+
+// stopJobsWhere ends the jobs a predicate selects.
+//
+// The jobs are stopped concurrently: each stop waits for its tree to be gone,
+// and doing them one after another would make revoking a connection with
+// three commands take three times as long as the slowest one.
+func (s *Server) stopJobsWhere(match func(*runningJob) bool, reason string) int {
+	s.jobs.mu.Lock()
+	var targets []*runningJob
+	for _, j := range s.jobs.jobs {
+		if match(j) {
+			targets = append(targets, j)
+		}
+	}
+	s.jobs.mu.Unlock()
+
+	var wg sync.WaitGroup
+	for _, j := range targets {
+		wg.Add(1)
+		go func(job *runningJob) {
+			defer wg.Done()
+			job.requestStop(reason)
+			select {
+			case <-job.done:
+			case <-time.After(10 * time.Second):
+			}
+		}(j)
+	}
+	wg.Wait()
+	return len(targets)
+}

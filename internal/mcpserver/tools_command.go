@@ -444,20 +444,27 @@ func (s *Server) handleRunTask(ctx context.Context, req *mcp.CallToolRequest, in
 		return toolError(tool, err), nil, nil
 	}
 
-	// A registered task still needs the owner's decision: it is a command, and
-	// the registry says what it is, not that it is harmless. What the registry
-	// buys is that there is no string to compose and no shell to read it.
+	// The task's risk is classified from the command the owner registered, so
+	// a registry holding `rm -rf /` shows a high-risk card rather than a safe
+	// one. The registry says what the command is; it does not say it is
+	// harmless.
+	shown := strings.Join(task.Argv, " ")
+	analysis := cmdrisk.Analyse(shown)
+
+	// A registered task still needs the owner's decision: it is a command. What
+	// the registry buys is that there is no string to compose and no shell to
+	// read it.
 	if g.decision != policy.Allow {
 		res, err := s.requestApproval(ctx, connID, in.Project, g, approvalRequest{
 			Action:  tool,
 			PermKey: store.PermCommand,
-			Risk:    "safe",
+			Risk:    string(analysis.Level),
 			Targets: []string{"."},
 			Payload: runTaskPayload{Task: name, Cwd: in.Cwd, Timeout: in.Timeout, Background: in.Background},
-			Command: strings.Join(task.Argv, " "),
+			Command: shown,
 			Cwd:     commandCwdForCard(in.Cwd),
-			Impact: fmt.Sprintf("runs the registered task %q in %s: %s",
-				name, in.Project, strings.Join(task.Argv, " ")),
+			Impact: fmt.Sprintf("runs the registered task %q in %s: %s (%s)",
+				name, in.Project, shown, analysis.Reason),
 			// A task is a fixed command, so there is no prefix to remember:
 			// allow_similar would mean nothing and allow_all is never offered
 			// for `command`.
@@ -475,6 +482,7 @@ func (s *Server) handleRunTask(ctx context.Context, req *mcp.CallToolRequest, in
 // what the owner registered, passed to the process directly.
 func (s *Server) startTask(ctx context.Context, connID, project string, task store.Task, cwd, dir string, timeoutSeconds int, background bool, started time.Time) *mcp.CallToolResult {
 	const tool = "run_task"
+	risk := string(cmdrisk.Analyse(strings.Join(task.Argv, " ")).Level)
 	window := foregroundWindow(started, timeoutSeconds, background)
 	job, err := s.startJob(ctx, startOptions{
 		ConnID:  connID,
@@ -482,16 +490,16 @@ func (s *Server) startTask(ctx context.Context, connID, project string, task sto
 		Command: strings.Join(task.Argv, " "),
 		Argv:    task.Argv,
 		Dir:     dir,
-		Risk:    "safe",
+		Risk:    risk,
 		Timeout: window,
 	})
 	if err != nil {
-		s.auditRisk(ctx, connID, project, tool, store.PermCommand, "safe",
+		s.auditRisk(ctx, connID, project, tool, store.PermCommand, risk,
 			"task="+task.Name, jobStartOutcome(err), "")
 		return commandStartError(tool, err)
 	}
 	rep := s.waitForeground(ctx, job, window)
-	s.auditCommand(ctx, connID, project, tool, "safe", "task="+task.Name, rep, "task")
+	s.auditCommand(ctx, connID, project, tool, risk, "task="+task.Name, rep, "task")
 	return jsonResult(rep, false)
 }
 
@@ -519,6 +527,13 @@ func runRunTask(ctx context.Context, s *Server, connID, project string, g *gate,
 		if strings.Join(t.Argv, " ") != a.Command {
 			return nil, fmt.Errorf("task %q was re-registered after the request was approved; "+
 				"call run_task again so the owner sees the command that will run", p.Task)
+		}
+		// The classification runs again: a task the owner re-registered after
+		// the card was approved is caught above, and a command the classifier
+		// now reads differently must not run under the old reading.
+		if now := string(cmdrisk.Analyse(strings.Join(t.Argv, " ")).Level); now != a.Risk {
+			return nil, fmt.Errorf("task %q is now classified %q but was approved as %q",
+				p.Task, now, a.Risk)
 		}
 		dir, err := resolveCommandDir(g.guard, p.Cwd)
 		if err != nil {

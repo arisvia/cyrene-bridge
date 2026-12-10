@@ -126,6 +126,12 @@ details summary{cursor:pointer;color:var(--muted);font-size:.85rem;margin-top:.4
 </section>
 
 <section>
+<h2>已允许的命令前缀</h2>
+<p class="muted">点过"允许同类"的命令会记在这里，之后这类命令不再弹审批卡。可随时撤销。</p>
+<div id="prefixes"></div>
+</section>
+
+<section>
 <h2>已登记任务</h2>
 <p class="muted">任务让模型按名字运行你登记的命令，参数由你写死，不需要它拼命令行。</p>
 <div id="tasks"></div>
@@ -385,6 +391,31 @@ function splitArgv(text){
   return out;
 }
 
+// Allowed prefixes are a standing exemption from the card, so they are listed
+// where the owner can see and remove them.
+async function refreshPrefixes(){
+  try {
+    const cs = (status && status.connections) || [];
+    const ws = (status && status.workspaces) || [];
+    const rows = [];
+    for (const c of cs) {
+      for (const w of ws) {
+        const d = await api('/api/prefixes?connection_id=' + encodeURIComponent(c.id) +
+          '&workspace_id=' + encodeURIComponent(w.id));
+        for (const p of (d.prefixes || [])) {
+          rows.push('<tr><td><code>' + esc(c.id.slice(0, 12)) + '</code></td><td><code>' +
+            esc(w.id) + '</code></td><td><code>' + esc(p) + '</code></td><td>' +
+            '<button class="danger" data-prefix-del="' + esc(p) + '" data-prefix-conn="' +
+            esc(c.id) + '" data-prefix-ws="' + esc(w.id) + '">撤销</button></td></tr>');
+        }
+      }
+    }
+    $('prefixes').innerHTML = rows.length
+      ? '<table><tr><th>连接</th><th>工作区</th><th>前缀</th><th></th></tr>' + rows.join('') + '</table>'
+      : '<div class="empty">还没有允许任何命令前缀。</div>';
+  } catch (e) {}
+}
+
 $('btnAddTask').onclick = async () => {
   const ws = $('taskWs').value;
   const name = $('taskName').value.trim();
@@ -449,6 +480,16 @@ document.addEventListener('click', async (ev) => {
     await refreshJobs();
   }
   if (t.dataset && t.dataset.jobLog) { await showJobLog(t.dataset.jobLog); }
+  if (t.dataset && t.dataset.prefixDel) {
+    try {
+      await api('/api/prefixes/remove', {
+        connection_id: t.dataset.prefixConn, workspace_id: t.dataset.prefixWs,
+        prefix: t.dataset.prefixDel,
+      });
+      toast('已撤销');
+    } catch (e) {}
+    await refreshPrefixes();
+  }
   if (t.dataset && t.dataset.taskDel) {
     const ws = t.dataset.taskWs;
     const list = (taskCache[ws] || []).filter(x => x.name !== t.dataset.taskDel);
@@ -486,13 +527,18 @@ function connectEvents(){
   for (const name of ['job_finished','job_stopped','tasks']) {
     es.addEventListener(name, () => { refreshJobs(); refreshTasks(); refreshAudit(); });
   }
+  // A prefix being recorded or removed changes what skips the card.
+  for (const name of ['approval_decided','prefix_removed','policy','policy_revoked']) {
+    es.addEventListener(name, () => { refreshPrefixes(); });
+  }
 }
 
 $('btnLogin').onclick = async () => {
   try {
     await api('/api/login', {password: $('password').value});
     $('password').value = '';
-    showApp(); await refresh(); await refreshAudit(); await refreshApprovals(); await refreshJobs(); await refreshTasks(); connectEvents();
+    showApp(); await refresh(); await refreshAudit(); await refreshApprovals(); await refreshJobs();
+    await refreshTasks(); await refreshPrefixes(); connectEvents();
   } catch (e) { /* the toast already reported it */ }
 };
 $('password').addEventListener('keydown', (ev) => { if (ev.key === 'Enter') $('btnLogin').click(); });

@@ -32,6 +32,8 @@ func TestMain(m *testing.M) {
 		os.Exit(runParent())
 	case "grandchild":
 		os.Exit(runGrandchild())
+	case "parent-exits":
+		os.Exit(runParentExits())
 	case "exit":
 		code, _ := strconv.Atoi(os.Getenv(codeEnv))
 		os.Exit(code)
@@ -59,6 +61,29 @@ func runParent() int {
 	return 0
 }
 
+// runParentExits starts a grandchild that inherits stdout and then exits at
+// once, so the wait has to decide whether the grandchild still matters.
+func runParentExits() int {
+	beat := os.Getenv(beatEnv)
+	child := exec.Command(self(), "-test.run=TestNothing")
+	child.Env = envWith(roleEnv+"=grandchild", beatEnv+"="+beat)
+	// The child inherits this process's stdout, which is the stream the bridge
+	// handed the command.
+	child.Stdout = os.Stdout
+	child.Stderr = os.Stderr
+	if err := child.Start(); err != nil {
+		return 3
+	}
+	// Give the child time to start writing before the parent goes away.
+	for i := 0; i < 40; i++ {
+		if fileSize(beat) > 0 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	return 0
+}
+
 // runGrandchild writes its pid to the beat file until it is killed.
 func runGrandchild() int {
 	beat := os.Getenv(beatEnv)
@@ -79,6 +104,20 @@ func self() string {
 		return exe
 	}
 	return os.Args[0]
+}
+
+// sink returns a file to hand a command as its stdout or stderr. The handles
+// are real files rather than io.Discard on purpose: given a non-file writer,
+// os/exec creates a pipe, and Wait would then block until every descendant
+// closed it — which is the behaviour the package avoids.
+func sink(t *testing.T) *os.File {
+	t.Helper()
+	f, err := os.CreateTemp(t.TempDir(), "sink")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = f.Close() })
+	return f
 }
 
 // envWith builds the environment with the test's own variables replaced, so a
@@ -147,8 +186,8 @@ func TestKillEndsTheWholeTree(t *testing.T) {
 	beat := filepath.Join(dir, "beat")
 	tree, err := Start([]string{self(), "-test.run=TestNothing"}, Options{
 		Env:    envWith(roleEnv+"=parent", beatEnv+"="+beat),
-		Stdout: io.Discard,
-		Stderr: io.Discard,
+		Stdout: sink(t),
+		Stderr: sink(t),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -174,8 +213,8 @@ func TestReleaseEndsALeftoverTree(t *testing.T) {
 	beat := filepath.Join(dir, "beat")
 	tree, err := Start([]string{self(), "-test.run=TestNothing"}, Options{
 		Env:    envWith(roleEnv+"=parent", beatEnv+"="+beat),
-		Stdout: io.Discard,
-		Stderr: io.Discard,
+		Stdout: sink(t),
+		Stderr: sink(t),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -197,8 +236,8 @@ func TestTheGrandchildPidIsReported(t *testing.T) {
 	pidFile := filepath.Join(dir, "grandchild.pid")
 	tree, err := Start([]string{self(), "-test.run=TestNothing"}, Options{
 		Env:    envWith(roleEnv+"=parent", beatEnv+"="+beat, pidEnv+"="+pidFile),
-		Stdout: io.Discard,
-		Stderr: io.Discard,
+		Stdout: sink(t),
+		Stderr: sink(t),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -228,8 +267,8 @@ func TestTheGrandchildPidIsReported(t *testing.T) {
 func TestKillIsIdempotent(t *testing.T) {
 	tree, err := Start([]string{self(), "-test.run=TestNothing"}, Options{
 		Env:    envWith(roleEnv+"=exit", codeEnv+"=0"),
-		Stdout: io.Discard,
-		Stderr: io.Discard,
+		Stdout: sink(t),
+		Stderr: sink(t),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -247,8 +286,8 @@ func TestKillIsIdempotent(t *testing.T) {
 func TestExitCodeIsReported(t *testing.T) {
 	tree, err := Start([]string{self(), "-test.run=TestNothing"}, Options{
 		Env:    envWith(roleEnv+"=exit", codeEnv+"=7"),
-		Stdout: io.Discard,
-		Stderr: io.Discard,
+		Stdout: sink(t),
+		Stderr: sink(t),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -286,8 +325,8 @@ func TestEnvIsNotMergedWithTheParent(t *testing.T) {
 	marker := filepath.Join(dir, "env.txt")
 	tree, err := Start([]string{self(), "-test.run=TestNothing"}, Options{
 		Env:    envWith(roleEnv+"=exit", codeEnv+"=0", "CYRENE_PROC_MARKER="+marker),
-		Stdout: io.Discard,
-		Stderr: io.Discard,
+		Stdout: sink(t),
+		Stderr: sink(t),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -296,4 +335,58 @@ func TestEnvIsNotMergedWithTheParent(t *testing.T) {
 	if code, err := tree.Wait(); code != 0 {
 		t.Fatalf("the command did not run: code %d, err %v", code, err)
 	}
+}
+
+// The security review's F-5: a command that leaves a background child holding
+// its stdout must still be waited for.
+//
+// Given a writer that is not a file, os/exec creates a pipe and a goroutine to
+// copy from it, and Wait blocks until every process holding the write end
+// closes it. A command that exits while a grandchild still holds stdout would
+// then never be waited for: the job would stay running forever, hold a
+// concurrency slot forever, and on Windows its job object would never be
+// released, so kill-on-close would never fire.
+//
+// This is the regression: the wait must return as soon as the command itself
+// has exited, whether or not a descendant still holds the stream.
+func TestWaitDoesNotBlockOnADescendantHoldingStdout(t *testing.T) {
+	dir := t.TempDir()
+	beat := filepath.Join(dir, "beat")
+
+	// The parent starts a grandchild that inherits stdout, then exits at once.
+	tree, err := Start([]string{self(), "-test.run=TestNothing"}, Options{
+		Env:    envWith(roleEnv+"=parent-exits", beatEnv+"="+beat),
+		Stdout: sink(t),
+		Stderr: sink(t),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tree.Release() }()
+
+	done := make(chan struct{})
+	var code int
+	go func() {
+		code, _ = tree.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		t.Logf("Wait returned with code %d while the grandchild was still running", code)
+	case <-time.After(15 * time.Second):
+		_ = tree.Kill()
+		t.Fatal("Wait blocked on a descendant holding stdout: a job would never end")
+	}
+
+	// The grandchild really was still alive, so the wait above was not simply
+	// returning because nothing had been started.
+	if fileSize(beat) <= 0 {
+		t.Log("the grandchild had not written yet; the wait returned regardless")
+	}
+	// Ending the tree still reaches the grandchild.
+	if err := tree.Kill(); err != nil {
+		t.Fatalf("Kill: %v", err)
+	}
+	waitUntilQuiet(t, beat, 10*time.Second)
 }

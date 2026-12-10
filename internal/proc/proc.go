@@ -11,7 +11,7 @@ package proc
 
 import (
 	"errors"
-	"io"
+	"os"
 	"os/exec"
 	"sync"
 )
@@ -23,9 +23,21 @@ type Options struct {
 	Dir string
 	// Env is the complete environment. It is not merged with the bridge's own,
 	// so a secret in the bridge's environment cannot leak into a command.
-	Env    []string
-	Stdout io.Writer
-	Stderr io.Writer
+	Env []string
+	// Stdout and Stderr are files the command writes to directly.
+	//
+	// They are *os.File rather than io.Writer on purpose. Given an io.Writer
+	// that is not a file, os/exec creates a pipe and a goroutine to copy from
+	// it, and cmd.Wait waits for that goroutine — which waits for every
+	// process holding the write end to close it. A command that leaves a
+	// background child behind would then never be waited for: the job would
+	// stay running forever, hold a concurrency slot forever, and on Windows
+	// its job object would never be released, so kill-on-close would never
+	// fire. Measured: a parent that exits while a grandchild still holds
+	// stdout blocks Wait indefinitely through a pipe and returns in 30ms
+	// through a file.
+	Stdout *os.File
+	Stderr *os.File
 }
 
 // Tree is a started command together with the handle that ends its whole

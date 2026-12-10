@@ -8,7 +8,7 @@
 package cmdrisk
 
 import (
-	"path/filepath"
+	"fmt"
 	"strings"
 )
 
@@ -58,56 +58,84 @@ var compoundMarkers = []string{"&&", "||", ";", "|", ">", "<", "`", "$(", "%", "
 // The list is deliberately broad: a false positive costs the owner one extra
 // look at a card, while a false negative lets a destructive command look
 // routine. Matching is done on a normalised string with runs of whitespace
-// collapsed, so `rm    -rf` and `rm -rf` are the same thing.
+// collapsed and a space at each end, so `rm    -rf` and `rm -rf` are the same
+// thing and a pattern written with a trailing space still matches at the end
+// of the command.
+//
+// The normalisation also removes what a shell removes before it runs — cmd's
+// `^` escape and quotes inside a word — so `r^m -rf` and `r""m -rf` are read as
+// `rm -rf`. A classifier that read the raw text and a shell that read it
+// differently would disagree about what the command is.
 var highPatterns = []struct {
 	needle string
 	why    string
 }{
+	// Recursive deletion, however the flags are ordered or spelled.
 	{"rm -rf", "deletes a directory tree without confirmation"},
 	{"rm -fr", "deletes a directory tree without confirmation"},
+	{"rm -r -f", "deletes a directory tree without confirmation"},
+	{"rm -f -r", "deletes a directory tree without confirmation"},
+	{"rm --recursive", "deletes a directory tree"},
+	{"rm --force", "deletes without confirmation"},
+	{"remove-item", "deletes files through PowerShell"},
+	{"rd /s", "removes a directory tree"},
+	{"rmdir /s", "removes a directory tree"},
+	{"del /s", "deletes files in subdirectories"},
+	{"del /q", "deletes without prompting"},
+	{"del /f", "deletes read-only files"},
+	// The flag may follow the path, so the /s form is matched anywhere.
+	{" /s ", "deletes in subdirectories"},
+	{" /s/q", "deletes in subdirectories"},
+	// Writing to a device, whichever way it is spelled.
+	{" dd ", "writes directly to a device"},
+	{"dd if=", "writes directly to a device"},
+	{"dd of=", "writes directly to a device"},
+	{"mkfs", "formats a filesystem"},
+	{"format ", "formats a filesystem"},
+	{"format.com", "formats a filesystem"},
+	{"diskpart", "edits disk partitions"},
+	{"fsutil", "changes filesystem metadata"},
+	{"cipher /w", "wipes free space"},
+	// Privilege.
 	{"sudo ", "runs with elevated privileges"},
 	{"doas ", "runs with elevated privileges"},
 	{"runas ", "runs as another user"},
-	{"mkfs", "formats a filesystem"},
-	{"format ", "formats a filesystem"},
-	{" dd ", "writes directly to a device"},
-	{"dd if=", "writes directly to a device"},
-	{"shutdown", "shuts the machine down"},
-	{"reboot", "reboots the machine"},
-	{"halt", "halts the machine"},
-	{"remove-item", "deletes files through PowerShell"},
-	{"del /s", "deletes files in subdirectories"},
-	{"del /q", "deletes without prompting"},
-	{"rd /s", "removes a directory tree"},
-	{"rmdir /s", "removes a directory tree"},
-	{"reg delete", "deletes registry keys"},
-	{"net user", "changes user accounts"},
-	{"diskpart", "edits disk partitions"},
-	{"bcdedit", "edits boot configuration"},
-	{"vssadmin", "manages shadow copies"},
 	{"takeown", "takes ownership of files"},
 	{"icacls", "changes file permissions"},
 	{"chmod 777", "makes files world-writable"},
 	{"chown -r", "changes file ownership"},
-	{"git push --force", "overwrites remote history"},
-	{"git push -f", "overwrites remote history"},
-	{"git reset --hard", "discards uncommitted work"},
-	{"git clean -fd", "deletes untracked files"},
-	{"git checkout --", "discards uncommitted work"},
-	{"git branch -d", "deletes a branch"},
-	{"git stash drop", "discards stashed work"},
+	// The machine itself.
+	{"shutdown", "shuts the machine down"},
+	{"reboot", "reboots the machine"},
+	{"halt", "halts the machine"},
+	{"bcdedit", "edits boot configuration"},
+	{"vssadmin", "manages shadow copies"},
+	// Accounts and the registry.
+	{"net user", "changes user accounts"},
+	{"net use", "mounts a network share"},
+	{"reg delete", "deletes registry keys"},
+	{"reg add", "adds a registry key"},
+	{"schtasks", "schedules a task"},
+	{"set-executionpolicy", "changes the script policy"},
+	// Running a string as a command, in either shell's spelling.
+	{"invoke-expression", "runs a string as a command"},
+	{"iex ", "runs a string as a command"},
+	{"iex(", "runs a string as a command"},
+	{"-enc ", "runs an encoded command"},
+	{"-encodedcommand", "runs an encoded command"},
+	{"-e ", "runs an encoded command"},
+	{"eval ", "runs a string as a command"},
+	// The network, and anything that fetches or installs.
 	{"curl", "reaches the network"},
 	{"wget", "reaches the network"},
 	{"invoke-webrequest", "reaches the network"},
-	{"invoke-expression", "runs a string as a command"},
-	{"iex ", "runs a string as a command"},
-	{"powershell -enc", "runs an encoded command"},
-	{"powershell -e ", "runs an encoded command"},
-	{"certutil -urlcache", "downloads a file"},
+	{"irm ", "reaches the network"},
+	{"certutil", "downloads a file"},
 	{"bitsadmin", "downloads a file"},
-	{"schtasks", "schedules a task"},
-	{"reg add", "adds a registry key"},
-	{"set-executionpolicy", "changes the script policy"},
+	{"ssh ", "opens a remote session"},
+	{"scp ", "copies to or from a remote host"},
+	{"rsync ", "copies to or from a remote host"},
+	{"mount ", "mounts a filesystem"},
 	{"npm publish", "publishes a package"},
 	{"go install", "installs a binary"},
 	{"pip install", "installs a package"},
@@ -115,43 +143,105 @@ var highPatterns = []struct {
 	{"winget install", "installs software"},
 	{"choco install", "installs software"},
 	{"docker run", "starts a container"},
-	{"ssh ", "opens a remote session"},
-	{"scp ", "copies to or from a remote host"},
-	{"net use", "mounts a network share"},
-	{"mount ", "mounts a filesystem"},
-	{"fsutil", "changes filesystem metadata"},
-	{"cipher /w", "wipes free space"},
+	// Discarding work that cannot be recovered from the working tree.
+	{"git push --force", "overwrites remote history"},
+	{"git push -f", "overwrites remote history"},
+	{"git reset --hard", "discards uncommitted work"},
+	{"git clean -f", "deletes untracked files"},
+	{"git checkout --", "discards uncommitted work"},
+	{"git branch -d", "deletes a branch"},
+	{"git stash drop", "discards stashed work"},
+	// Covering tracks.
 	{"wevtutil cl", "clears a log"},
 	{"clear-history", "clears shell history"},
 	{"history -c", "clears shell history"},
 }
 
-// safeCommands are the first words that are recognised as ordinary build,
-// test and inspection commands. Only a command whose first word is in this
-// list, and which carries no compound marker, is treated as safe.
+// safeSubcommands maps a command word to the second words that make it safe.
 //
-// The list says nothing about whether the command is allowed to run; it says
-// that its effect is narrow enough to describe by its first word.
-var safeCommands = map[string]bool{
-	// Build and test.
-	"go": true, "npm": true, "pnpm": true, "yarn": true, "bun": true,
-	"node": true, "deno": true, "python": true, "python3": true, "py": true,
-	"pytest": true, "cargo": true, "rustc": true, "mvn": true, "gradle": true,
-	"dotnet": true, "make": true, "cmake": true, "tsc": true, "vite": true,
-	"eslint": true, "prettier": true, "jest": true, "vitest": true, "mocha": true,
-	// Inspection.
-	"ls": true, "dir": true, "cat": true, "type": true, "head": true, "tail": true,
-	"wc": true, "grep": true, "find": true, "fd": true, "rg": true, "tree": true,
-	"echo": true, "pwd": true, "whoami": true, "date": true, "uname": true,
-	"which": true, "where": true, "file": true, "stat": true, "du": true, "df": true,
-	// Version control, read-only by default; the dangerous forms are caught by
-	// highPatterns above.
-	"git": true, "hg": true, "svn": true,
-	// Compilers and linters.
-	"gcc": true, "clang": true, "javac": true, "java": true, "gofmt": true,
-	"gofumpt": true, "golangci-lint": true, "staticcheck": true, "vet": true,
-	"shellcheck": true, "ruff": true, "black": true, "mypy": true, "flake8": true,
-	"rustfmt": true, "clippy-driver": true,
+// A whole first word is not enough to describe what a command does. `python`,
+// `node`, `make` and `find` all run code of the caller's choosing, `cat` and
+// `type` read any file on the machine, and `git` reaches a remote — so
+// remembering the word `python` would let the next `python -c "..."` through
+// with no card at all, which is a standing permission to run anything. What
+// makes `go test ./...` describable is `go test`, not `go`.
+//
+// A word with an empty list is safe on its own, because it takes no argument
+// that changes what it does. A word that is absent from this map is not safe.
+//
+// The list says nothing about whether a command may run; it says that its
+// effect is narrow enough to describe by its first two words.
+var safeSubcommands = map[string][]string{
+	// Build and test. The subcommand is what bounds the effect: `go run`
+	// executes a program, `go test` does not.
+	"go":     {"test", "build", "vet", "fmt", "list", "version", "mod", "env", "doc", "tool"},
+	"npm":    {"test", "run", "ls", "ci", "audit", "outdated", "why", "pack"},
+	"pnpm":   {"test", "run", "list", "ls", "why", "audit", "outdated"},
+	"yarn":   {"test", "run", "list", "why", "audit", "outdated"},
+	"bun":    {"test", "run", "build", "pm"},
+	"cargo":  {"test", "build", "check", "fmt", "clippy", "tree", "metadata", "doc"},
+	"mvn":    {"test", "verify", "compile", "validate", "dependency"},
+	"gradle": {"test", "build", "check", "tasks", "dependencies", "projects"},
+	"dotnet": {"test", "build", "restore", "list", "format"},
+	"cmake":  {"--build", "--version"},
+	// Linters and formatters check code rather than run it.
+	"tsc": {}, "eslint": {}, "prettier": {}, "gofmt": {}, "gofumpt": {},
+	"golangci-lint": {}, "staticcheck": {}, "shellcheck": {}, "ruff": {},
+	"black": {}, "mypy": {}, "flake8": {}, "rustfmt": {},
+	// Inspection that cannot reach outside the directory it is pointed at.
+	"ls": {}, "dir": {}, "tree": {}, "wc": {}, "pwd": {}, "whoami": {},
+	"date": {}, "uname": {}, "which": {}, "where": {}, "file": {}, "stat": {},
+	"du": {}, "df": {}, "echo": {}, "head": {}, "tail": {}, "grep": {}, "rg": {},
+	"fd": {},
+	// Version control, read-only forms only. Anything that writes or reaches
+	// a remote is absent, so `git push` is not safe however it is spelled.
+	"git": {"status", "log", "diff", "show", "branch", "remote", "describe",
+		"rev-parse", "ls-files", "blame", "tag", "config", "shortlog", "count-objects"},
+	"hg":  {"status", "log", "diff", "summary", "branches", "identify"},
+	"svn": {"status", "log", "diff", "info", "list"},
+	// Compilers, which produce an artefact rather than running it.
+	"gcc": {}, "clang": {}, "javac": {}, "rustc": {},
+}
+
+// neverSafe are words that can never be safe, whatever follows them.
+//
+// They are listed explicitly rather than left absent so that a caller reading
+// the classification can see why a command was refused the shortcut: each of
+// these runs code, reads any file, or reaches the network on the strength of
+// an argument the classifier cannot bound.
+var neverSafe = map[string]string{
+	"python":     "runs code given as an argument",
+	"python3":    "runs code given as an argument",
+	"py":         "runs code given as an argument",
+	"node":       "runs code given as an argument",
+	"deno":       "runs code given as an argument",
+	"bunx":       "runs code given as an argument",
+	"npx":        "runs code given as an argument",
+	"java":       "runs code given as an argument",
+	"perl":       "runs code given as an argument",
+	"ruby":       "runs code given as an argument",
+	"php":        "runs code given as an argument",
+	"pwsh":       "runs code given as an argument",
+	"powershell": "runs code given as an argument",
+	"cmd":        "runs another command line",
+	"sh":         "runs another command line",
+	"bash":       "runs another command line",
+	"zsh":        "runs another command line",
+	"eval":       "runs a string as a command",
+	"make":       "runs whatever its makefile defines",
+	"cat":        "reads any file on this machine",
+	"type":       "reads any file on this machine",
+	"more":       "reads any file on this machine",
+	"less":       "reads any file on this machine",
+	"find":       "can execute a program for every file it finds",
+	"xargs":      "runs a program on its input",
+	"curl":       "reaches the network",
+	"wget":       "reaches the network",
+	"ssh":        "opens a remote session",
+	"scp":        "copies to or from a remote host",
+	"rsync":      "copies to or from a remote host",
+	"docker":     "starts a container",
+	"kubectl":    "changes a cluster",
 }
 
 // Analyse classifies a command string.
@@ -205,29 +295,93 @@ func Analyse(command string) Analysis {
 		}
 	}
 
-	prefix := firstWord(trimmed)
-	if safeCommands[strings.ToLower(prefix)] {
+	// The path check reads the word as written, before any path or extension
+	// is stripped: `.\go.exe` and `go` are the same command name once the path
+	// is removed, and only the spelling tells them apart.
+	raw := leadingWord(trimmed)
+	word := strings.ToLower(firstWord(trimmed))
+
+	// A word that can never be safe is reported as such, so the card says why
+	// rather than calling the command merely unfamiliar.
+	if why, bad := neverSafe[word]; bad {
+		return Analysis{
+			Level:  LevelUnknown,
+			Reason: "this command " + why + ", so what it does is not described by its first word",
+		}
+	}
+	// A path spells out which program runs, which is the caller's choice of
+	// code rather than a command on PATH. `.\go.exe` is not the `go` the
+	// classifier knows, and a directory a cloned repository controls is where
+	// such a file would be planted.
+	if IsPathLike(raw) {
+		return Analysis{
+			Level:  LevelUnknown,
+			Reason: "this command runs a program by path, so what it does depends on that file",
+		}
+	}
+
+	subs, known := safeSubcommands[word]
+	if !known {
+		return Analysis{
+			Level:  LevelUnknown,
+			Reason: "the command starts with " + quoteWord(firstWord(trimmed)) + ", which this build does not recognise",
+		}
+	}
+	if len(subs) == 0 {
 		return Analysis{
 			Level:  LevelSafe,
-			Prefix: strings.ToLower(prefix),
-			Reason: "runs " + prefix + ", an ordinary build, test or inspection command",
+			Prefix: word,
+			Reason: "runs " + word + ", which does not take an argument that changes what it does",
+		}
+	}
+	// The second word has to be one of the bounded ones. An option is not a
+	// subcommand: `go -C /elsewhere test` is not `go test`.
+	second := secondWord(trimmed)
+	if second == "" || strings.HasPrefix(second, "-") {
+		return Analysis{
+			Level:  LevelUnknown,
+			Reason: fmt.Sprintf("%s needs a subcommand this build recognises before it can describe what it does", word),
+		}
+	}
+	for _, s := range subs {
+		if strings.EqualFold(s, second) {
+			return Analysis{
+				Level:  LevelSafe,
+				Prefix: word + " " + strings.ToLower(second),
+				Reason: "runs " + word + " " + strings.ToLower(second) + ", whose effect does not depend on its arguments",
+			}
 		}
 	}
 	return Analysis{
 		Level:  LevelUnknown,
-		Reason: "the command starts with " + quoteWord(prefix) + ", which this build does not recognise",
+		Reason: fmt.Sprintf("%s %s is not one of the %s forms this build can describe", word, quoteWord(second), word),
 	}
 }
 
-// normalise lower-cases the command and collapses every run of whitespace to
-// one space, so a pattern is not evaded by padding.
+// normalise reduces a command to what the shell will actually run, for
+// pattern matching.
+//
+// Three things are removed, because a shell removes them before it runs
+// anything: cmd.exe's `^` escape, quotes inside a word, and runs of
+// whitespace. `r^m -rf` and `r""m -rf` are both `rm -rf` to the shell, and a
+// classifier that read the raw text would disagree with it about what the
+// command is.
+//
+// The result is padded with one space at each end, so a pattern written with a
+// leading or trailing space matches at the edge of the command: `" dd "`
+// matches `dd of=/dev/sda` as well as `echo dd`. Trimming instead would leave
+// every such pattern unable to match a first or last word.
 func normalise(s string) string {
-	lower := strings.ToLower(s)
 	var b strings.Builder
-	b.Grow(len(lower))
-	space := false
-	for _, r := range lower {
-		if r == ' ' || r == '\t' || r == '\n' || r == '\r' || r == '\v' || r == '\f' {
+	b.Grow(len(s) + 2)
+	b.WriteByte(' ')
+	space := true
+	for _, r := range strings.ToLower(s) {
+		switch r {
+		case '^', '"', '\'':
+			// Removed by the shell, so it must not hide a pattern.
+			continue
+		case ' ', '\t', '\n', '\r', '\v', '\f':
 			if !space {
 				b.WriteByte(' ')
 				space = true
@@ -237,9 +391,10 @@ func normalise(s string) string {
 		space = false
 		b.WriteRune(r)
 	}
-	// A leading and trailing space would break a prefix match such as " dd ".
-	out := b.String()
-	return strings.TrimSpace(out)
+	if !space {
+		b.WriteByte(' ')
+	}
+	return b.String()
 }
 
 // firstWord returns the command word, with any path and extension stripped.
@@ -262,10 +417,38 @@ func firstWord(s string) string {
 	if i := strings.LastIndexAny(word, `/\`); i >= 0 {
 		word = word[i+1:]
 	}
-	word = strings.TrimSuffix(word, ".exe")
-	word = strings.TrimSuffix(word, ".cmd")
-	word = strings.TrimSuffix(word, ".bat")
+	// The extension is stripped case-insensitively: GO.EXE and go.exe are the
+	// same program, and folding only here would make the lookup below miss a
+	// spelling the shell accepts.
+	for _, ext := range []string{".exe", ".cmd", ".bat", ".com"} {
+		if len(word) > len(ext) && strings.EqualFold(word[len(word)-len(ext):], ext) {
+			word = word[:len(word)-len(ext)]
+			break
+		}
+	}
 	return word
+}
+
+// secondWord reads the word after the first, honouring quotes the same way.
+// It is what bounds a command whose first word alone does not describe it.
+func secondWord(s string) string {
+	rest := strings.TrimLeft(s, " \t\r\n\v\f")
+	first := leadingWord(rest)
+	if first == "" {
+		return ""
+	}
+	// Advance past the first word, including its quotes, so a path with a
+	// space does not turn its tail into the second word.
+	if q := rest[0]; q == '"' || q == '\'' {
+		if end := strings.IndexByte(rest[1:], q); end >= 0 {
+			rest = rest[1+end+1:]
+		} else {
+			return ""
+		}
+	} else {
+		rest = rest[len(first):]
+	}
+	return leadingWord(rest)
 }
 
 // leadingWord reads the first word of a command string, honouring quotes.
@@ -358,10 +541,12 @@ func (a Analysis) AllowsSimilar() bool {
 // MatchesPrefix reports whether a command is covered by a prefix the owner
 // allowed.
 //
-// The comparison is on the first word alone. A prefix is never a substring
-// match: `go` must not allow `gopher`, and a compound command must not be
-// allowed by any prefix, because its first word describes only part of what
-// it runs.
+// The comparison is on the whole prefix, which is one word or two — never a
+// substring, so `go test` must not cover `go testrace`, and `go` must not
+// cover `gopher`. A compound command is never covered, because its first words
+// describe only part of what it runs. A command the classifier does not call
+// safe is never covered either: a prefix that was allowed while the command
+// read as ordinary must not silently carry a form of it that does not.
 func MatchesPrefix(command string, prefixes []string) bool {
 	if len(prefixes) == 0 {
 		return false
@@ -375,52 +560,34 @@ func MatchesPrefix(command string, prefixes []string) bool {
 			return false
 		}
 	}
-	// A prefix that was allowed while this command was classified high risk
-	// must not silently cover a high-risk form of it: `git` is a safe prefix,
-	// `git push --force` is not.
-	if a := Analyse(command); a.Level == LevelHigh {
+	// The command is classified again rather than compared word by word, so
+	// the same rules that decide whether a card may offer the shortcut decide
+	// whether a recorded one applies.
+	a := Analyse(command)
+	if a.Level != LevelSafe {
 		return false
 	}
-	word := strings.ToLower(firstWord(trimmed))
 	for _, p := range prefixes {
-		if strings.EqualFold(p, word) {
+		if strings.EqualFold(p, a.Prefix) {
 			return true
 		}
 	}
 	return false
 }
 
-// SafePrefixes returns the first words this build recognises, for the panel's
-// display. The order is stable so the list does not shuffle between calls.
-func SafePrefixes() []string {
-	out := make([]string, 0, len(safeCommands))
-	for k := range safeCommands {
-		out = append(out, k)
-	}
-	sortStrings(out)
-	return out
-}
-
-func sortStrings(s []string) {
-	for i := 1; i < len(s); i++ {
-		for j := i; j > 0 && s[j] < s[j-1]; j-- {
-			s[j], s[j-1] = s[j-1], s[j]
-		}
-	}
-}
-
-// IsPathLike reports whether a word names a file rather than a command on
-// PATH. A path-like first word means the command's behaviour depends on a file
-// inside the workspace, which the owner should see spelled out.
+// IsPathLike reports whether a word names a file in a particular place rather
+// than a command to be looked up on PATH.
+//
+// What makes a path dangerous is the directory it names: `.\go.exe` is
+// whatever sits in the working directory, which is a directory the model
+// chooses and a cloned repository controls. A bare `go.exe` is resolved on
+// PATH exactly as `go` is, so the extension alone does not make it a path —
+// treating it as one would refuse `go.exe test ./...` on a machine where that
+// is how the toolchain is spelled.
 func IsPathLike(word string) bool {
 	if word == "" {
 		return false
 	}
-	if strings.ContainsAny(word, `/\`) {
-		return true
-	}
-	if len(word) > 1 && word[1] == ':' {
-		return true
-	}
-	return filepath.Ext(word) != ""
+	// A separator or a drive letter means a particular file, not a lookup.
+	return strings.ContainsAny(word, `/\`) || (len(word) > 1 && word[1] == ':')
 }

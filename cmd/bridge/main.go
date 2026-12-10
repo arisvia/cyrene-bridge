@@ -167,7 +167,7 @@ func run() error {
 		MaxHeaderBytes:    64 << 10,
 	}
 
-	go cleanupLoop(ctx, st, oauthSrv, panelAuth)
+	go cleanupLoop(ctx, cfg, st, oauthSrv, panelAuth)
 
 	errCh := make(chan error, 1)
 	go func() {
@@ -263,7 +263,7 @@ func securityHeaders(next http.Handler) http.Handler {
 
 // cleanupLoop removes expired rows, stale rate-limit buckets and stale login
 // throttles every 5 minutes (docs/PROTOCOL.md §4.7).
-func cleanupLoop(ctx context.Context, st *store.Store, oauthSrv *oauth.Server, panelAuth *panel.Auth) {
+func cleanupLoop(ctx context.Context, cfg *config.Config, st *store.Store, oauthSrv *oauth.Server, panelAuth *panel.Auth) {
 	ticker := time.NewTicker(5 * time.Minute)
 	defer ticker.Stop()
 	for {
@@ -273,6 +273,15 @@ func cleanupLoop(ctx context.Context, st *store.Store, oauthSrv *oauth.Server, p
 		case <-ticker.C:
 			if err := st.Cleanup(ctx); err != nil {
 				slog.Warn("cleanup failed", "err", err)
+			}
+			// The store's cleanup deletes the job rows; the files those rows
+			// pointed at are collected here. Without this a command's output
+			// stays on disk forever, and a command's output can carry
+			// anything the command printed.
+			if n, err := mcpserver.CleanRunLogs(cfg.DataDir); err != nil {
+				slog.Warn("run log cleanup failed", "err", err)
+			} else if n > 0 {
+				slog.Info("removed old command logs", "count", n)
 			}
 			oauthSrv.SweepRateLimits()
 			panelAuth.SweepLogins()
