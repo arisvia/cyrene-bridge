@@ -68,21 +68,20 @@ func (s *Server) Handler() http.Handler {
 	return h
 }
 
-// registerTools registers the M1 tool set. M1 ships exactly one read-only
-// tool so that the link can be proven end to end.
+// registerTools registers every tool this build exposes.
+//
+// M1 shipped workspace_status alone so the link could be proven end to end.
+// M2 adds the read-only workspace tools; each one goes through
+// resolveWorkspace, which enforces the policy before touching a path.
 func (s *Server) registerTools() {
 	mcp.AddTool(s.mcp, &mcp.Tool{
 		Name:        "workspace_status",
 		Title:       "Workspace status",
 		Description: "Report the local workspaces this connection may read, with their absolute paths, git branch, dirty-file count, most recent commit and whether a handoff file exists. Call this first when the user says \"continue\", \"resume\" or \"接着上次\", and before touching any other tool, because it tells you which project names are valid for the other tools. Returns a JSON object; nothing is modified.",
-		Annotations: &mcp.ToolAnnotations{
-			Title:           "Workspace status",
-			ReadOnlyHint:    true,
-			DestructiveHint: new(false),
-			OpenWorldHint:   new(false),
-			IdempotentHint:  true,
-		},
+		Annotations: readOnlyAnnotations("Workspace status"),
 	}, s.handleWorkspaceStatus)
+
+	s.registerReadTools()
 }
 
 // emptyInput takes no parameters. It is a struct (not `any`) so the SDK

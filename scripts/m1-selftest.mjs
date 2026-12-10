@@ -415,13 +415,29 @@ async function main() {
   const list = await mcp(access, 'tools/list', {}, 2);
   ok('tools/list returns 200', list.status === 200, `got ${list.status}`);
   const tools = list.json?.result?.tools || [];
-  ok('workspace_status is listed', tools.some((t) => t.name === 'workspace_status'),
-    tools.map((t) => t.name).join(','));
-  const tool = tools.find((t) => t.name === 'workspace_status');
-  ok('tool declares readOnlyHint=true', tool?.annotations?.readOnlyHint === true, JSON.stringify(tool?.annotations));
-  ok('tool declares destructiveHint=false', tool?.annotations?.destructiveHint === false);
-  ok('tool declares openWorldHint=false', tool?.annotations?.openWorldHint === false);
-  ok('tool has no outputSchema (platform ignores structuredContent)', tool?.outputSchema === undefined);
+  const expectedTools = ['workspace_status', 'list_directory', 'search_files', 'read_file',
+    'read_project_files', 'read_image', 'read_handoff'];
+  const listed = tools.map((t) => t.name);
+  for (const name of expectedTools) {
+    ok(`${name} is listed`, listed.includes(name), listed.join(','));
+  }
+  // Every tool must carry the full annotation set: the platform treats a
+  // missing annotation as most dangerous (docs/TOOLS.md §1).
+  for (const t of tools) {
+    ok(`${t.name} declares readOnlyHint=true`, t.annotations?.readOnlyHint === true, JSON.stringify(t.annotations));
+    ok(`${t.name} declares destructiveHint=false`, t.annotations?.destructiveHint === false);
+    ok(`${t.name} declares openWorldHint=false`, t.annotations?.openWorldHint === false);
+    ok(`${t.name} has no outputSchema`, t.outputSchema === undefined);
+    ok(`${t.name} has a description`, typeof t.description === 'string' && t.description.length > 0);
+  }
+  // The model fills arguments from the schema alone, so each parameter needs
+  // its own description.
+  for (const t of tools) {
+    const props = t.inputSchema?.properties || {};
+    for (const [name, p] of Object.entries(props)) {
+      ok(`${t.name}.${name} is described`, typeof p?.description === 'string' && p.description.length > 0);
+    }
+  }
 
   // -------------------------------------------------- zero permissions
   section('9. Zero-permission start');
@@ -432,6 +448,23 @@ async function main() {
   ok('refusal is a structured JSON error', deniedText.includes('"status"') && deniedText.includes('denied'),
     deniedText.slice(0, 120));
   ok('refusal explains how to get access', /grant/i.test(deniedText));
+
+  // Every M2 read tool must be refused the same way. A tool that answered
+  // before the grant would be a hole in the permission model.
+  const ungranted = [
+    ['list_directory', { project: 'selftest' }],
+    ['read_file', { project: 'selftest', path: 'README.md' }],
+    ['search_files', { project: 'selftest', pattern: 'x' }],
+    ['read_project_files', { project: 'selftest', paths: ['README.md'] }],
+    ['read_image', { project: 'selftest', path: 'x.png' }],
+    ['read_handoff', { project: 'selftest' }],
+  ];
+  for (const [name, args] of ungranted) {
+    const r = await mcp(access, 'tools/call', { name, arguments: args });
+    const text = r.json?.result?.content?.[0]?.text || '';
+    ok(`${name} is refused without a grant`, r.json?.result?.isError === true && text.includes('"denied"'),
+      text.slice(0, 120));
+  }
 
   const statusAfterPair = await panelReq('/api/status');
   const conns = statusAfterPair.json?.connections || [];
@@ -451,6 +484,20 @@ async function main() {
     // run with that unproven.
     skip('explicit grant + successful tools/call', 'set SELFTEST_WORKSPACE to a project directory');
   } else {
+    // The read-tool cases below need a file that exists and a .git directory,
+    // otherwise they would prove "not found" instead of the guard that is
+    // meant to be under test. Make them true rather than assuming a caller
+    // supplied a suitable directory.
+    const { mkdirSync, writeFileSync, existsSync } = await import('node:fs');
+    const { join } = await import('node:path');
+    mkdirSync(join(wsPath, '.git'), { recursive: true });
+    if (!existsSync(join(wsPath, '.git', 'config'))) {
+      writeFileSync(join(wsPath, '.git', 'config'), '[core]\n');
+    }
+    if (!existsSync(join(wsPath, 'README.md'))) {
+      writeFileSync(join(wsPath, 'README.md'), '# selftest\n\npackage sample\n');
+    }
+
     const addWs = await panelReq('/api/workspaces', panelPost({ id: 'selftest', path: wsPath, is_default: true }));
     ok('workspace registered', addWs.status === 200, `${addWs.status} ${addWs.text.slice(0, 120)}`);
 
@@ -482,10 +529,62 @@ async function main() {
     ok('result lists the granted workspace', parsed?.workspaces?.some((w) => w.id === 'selftest'), body.slice(0, 200));
     ok('result carries no structuredContent', allowed.json?.result?.structuredContent === undefined);
 
+    // ------------------------------------------- M2 read tools, granted
+    section('10b. Read tools with a grant');
+    const callTool = async (name, args) => {
+      const r = await mcp(access, 'tools/call', { name, arguments: args });
+      let p = null;
+      try { p = JSON.parse(r.json?.result?.content?.[0]?.text || ''); } catch { /* checked by caller */ }
+      return { r, p, text: r.json?.result?.content?.[0]?.text || '' };
+    };
+
+    const ls = await callTool('list_directory', { project: 'selftest' });
+    ok('list_directory succeeds', ls.r.json?.result?.isError !== true, ls.text.slice(0, 160));
+    ok('list_directory returns entries', Array.isArray(ls.p?.entries), ls.text.slice(0, 160));
+    ok('list_directory reports its path', typeof ls.p?.path === 'string');
+
+    const rf = await callTool('read_file', { project: 'selftest', path: 'README.md' });
+    ok('read_file succeeds on a file that exists', rf.r.json?.result?.isError !== true, rf.text.slice(0, 160));
+    ok('read_file numbers its lines', typeof rf.p?.content === 'string' && /^\s*1\t/.test(rf.p.content),
+      String(rf.p?.content).slice(0, 80));
+    ok('read_file reports the line count', typeof rf.p?.lines === 'number');
+
+    const sf = await callTool('search_files', { project: 'selftest', pattern: 'package' });
+    ok('search_files succeeds', sf.r.json?.result?.isError !== true, sf.text.slice(0, 160));
+    ok('search_files reports hits and a scan count', Array.isArray(sf.p?.hits) && typeof sf.p?.files_scanned === 'number',
+      sf.text.slice(0, 160));
+
+    const batch = await callTool('read_project_files', { project: 'selftest', paths: ['README.md'] });
+    ok('read_project_files succeeds', batch.r.json?.result?.isError !== true, batch.text.slice(0, 160));
+    ok('read_project_files counts what it read', batch.p?.read === 1, batch.text.slice(0, 160));
+
+    const ho = await callTool('read_handoff', { project: 'selftest' });
+    ok('read_handoff succeeds even when the note is absent', ho.r.json?.result?.isError !== true, ho.text.slice(0, 160));
+    ok('read_handoff reports whether the note exists', typeof ho.p?.exists === 'boolean');
+
+    // --------------------------------------------- path guard, negative
+    section('10c. Path guard');
+    for (const [label, path] of [
+      ['parent reference', '../outside.txt'],
+      ['deep parent reference', 'src/../../outside.txt'],
+      ['absolute path elsewhere', 'C:/Windows/System32/drivers/etc/hosts'],
+    ]) {
+      const esc = await callTool('read_file', { project: 'selftest', path });
+      ok(`read_file refuses ${label}`, esc.r.json?.result?.isError === true, esc.text.slice(0, 120));
+      ok(`${label} is reported as outside the workspace`, /outside_workspace/.test(esc.text), esc.text.slice(0, 160));
+    }
+    const gitDir = await callTool('read_file', { project: 'selftest', path: '.git/config' });
+    ok('read_file refuses the .git directory', /protected_path/.test(gitDir.text), gitDir.text.slice(0, 160));
+    const badGlob = await callTool('search_files', { project: 'selftest', pattern: 'x', glob: '../*' });
+    ok('search_files refuses a glob with a path separator', badGlob.r.json?.result?.isError === true,
+      badGlob.text.slice(0, 120));
+    const badRe = await callTool('search_files', { project: 'selftest', pattern: 'func(' });
+    ok('an invalid regex is reported, not thrown', /invalid_pattern/.test(badRe.text), badRe.text.slice(0, 160));
+
     const other = await panelReq('/api/policies/grant', panelPost({
       connection_id: connId, workspace_id: 'selftest', permission: 'command', decision: 'allow',
     }));
-    ok('command permission cannot be granted in M1', other.status === 400, `got ${other.status}`);
+    ok('command permission cannot be granted in this build', other.status === 400, `got ${other.status}`);
 
     const revoke = await panelReq('/api/policies/revoke', panelPost({ connection_id: connId, workspace_id: 'selftest' }));
     ok('grant can be revoked', revoke.status === 200);
@@ -536,11 +635,15 @@ async function main() {
     ok('no plaintext token, code or pairing code is in the database', leaked.length === 0, leaked.join(','));
     ok('every stored secret is a 64-hex SHA-256 digest', nonHash.length === 0, nonHash.join(','));
     const auditRows = db.prepare('SELECT args_summary FROM audit').all().map((r) => r.args_summary);
-    // The M1 tool writes "{}" or "workspaces=N". A real leak would be a long
-    // value or one containing file content, so compare against the known
-    // shapes instead of a vague length bound.
+    // The summaries carry paths and counts so a call can be traced afterwards,
+    // but never file content (docs/SECURITY.md §5.3). Assert that property
+    // rather than a fixed set of shapes, which every new tool would break.
     ok('every audit summary is a short shape, not file content',
-      auditRows.length > 0 && auditRows.every((s) => /^\{\}$|^workspaces=\d+$/.test(s)),
+      auditRows.length > 0 && auditRows.every((s) => typeof s === 'string' && s.length > 0 && s.length <= 200 &&
+        !s.includes('\n') && !/package main|selftest\n|^# /.test(s)),
+      JSON.stringify(auditRows.slice(0, 5)));
+    // The summaries do have to name what was touched, or the log is useless.
+    ok('audit summaries name the path or the count', auditRows.some((s) => /^(path|pattern|files|workspaces)=/.test(s)),
       JSON.stringify(auditRows.slice(0, 5)));
     db.close();
   }
@@ -622,7 +725,7 @@ async function main() {
     console.log('Set the variables named above, or SELFTEST_ALLOW_SKIPS=1 to accept a partial run.');
     process.exit(2);
   }
-  console.log('\x1b[32mAll M1 checks passed.\x1b[0m');
+  console.log('\x1b[32mAll checks passed.\x1b[0m');
 }
 
 main().catch((err) => {

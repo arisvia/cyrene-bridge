@@ -34,19 +34,31 @@ go-sdk 的 `ToolAnnotations` 里 `ReadOnlyHint` 是 `bool`，`DestructiveHint` �
 
 ## 3. 工具清单
 
-### 3.1 工作区与交接（`read`）
+### 3.1 工作区与交接（`read`）✅ M2 已实现
 
 | 工具 | 参数 | 返回 |
 |---|---|---|
 | `workspace_status` | — | 已登记工作区、默认工作区、每个工作区的路径、分支、脏文件数、最近提交、可用任务、指令文件（`AGENTS.md` / `.agents/`）是否存在 |
-| `list_directory` | `project`, `path`（相对，缺省根） | 条目列表：名称、类型、大小、修改时间。跳过 `.git`、依赖目录 |
-| `search_files` | `project`, `pattern`（正则）, `glob`, `max_results`（≤ 200） | 命中列表：路径、行号、该行内容（截断） |
-| `read_file` | `project`, `path`, `start_line`, `end_line` | 带行号的文本；二进制拒绝；单次上限 256 KiB |
-| `read_project_files` | `project`, `paths[]`（≤ 20） | 批量读，减少往返 |
-| `read_image` | `project`, `path` | `[json_metadata, ImageContent]`；魔数校验 PNG/JPEG/WebP/GIF，单次 ≤ 5 MiB |
-| `read_handoff` | `project` | `.agents/handoff.md` 内容（不存在则说明如何创建） |
+| `list_directory` | `project`, `path`（相对，缺省根）, `depth`（≤ 3） | 条目列表：名称、类型、大小、修改时间；符号链接附带指向。`.git` 与依赖目录列为 `skipped_dirs` 而不是被遍历 |
+| `search_files` | `project`, `pattern`（Go RE2 正则）, `glob`（单段）, `max_results`（≤ 200） | 命中列表：路径、行号、该行内容（截断 500 字节）。附 `files_scanned` / `files_skipped`，让模型能区分"没有匹配"与"没搜过" |
+| `read_file` | `project`, `path`, `start_line`, `end_line` | 带行号的文本；二进制拒绝；单次上限 256 KiB。CRLF 归一化，行号与编辑器一致 |
+| `read_project_files` | `project`, `paths[]`（≤ 20） | 批量读；每个文件独立成败，不因一个失败而丢掉其余 |
+| `read_image` | `project`, `path` | `[json_metadata, ImageContent]`；**按文件字节的魔数**判定 PNG/JPEG/WebP/GIF，不信任扩展名；单次 ≤ 5 MiB；附像素尺寸 |
+| `read_handoff` | `project` | `.agents/handoff.md` 内容；不存在时返回 `exists: false` 与创建说明（不是错误） |
 
 `workspace_status` 与 `read_handoff` 是交接入口，server instructions 里要求模型在"继续"时先调它们。
+
+**实现位置**：`internal/mcpserver/tools_read.go`（处理器）、`internal/mcpserver/files.go`（读取与搜索）、
+`internal/workspace/guard.go`（路径守卫）。每个工具都经 `resolveWorkspace` 先过策略引擎再碰路径。
+
+**路径守卫的行为**（`internal/workspace`，测试见 `guard_test.go`）：
+
+- 拒绝：空串、NUL 字符、UNC / 设备路径（`\\server\share`、`\\?\C:\…`）、协议 URL（`file://`、`https://`；单字母盘符不算）。
+- **先做词法包含判断，再解析符号链接**：工作区外的路径一律报 `outside_workspace`，无论目标是否存在。
+  否则"存在"与"不存在"返回不同错误，模型就能探测本机任意路径是否存在。
+- 符号链接解析后落在工作区外 → `outside_workspace`；返回的是**解析后的**路径，检查与后续读取指向同一个 inode。
+- 受保护：桥接器状态目录、工作区自身的 `.git`（按相对根判断，不误伤位于 `.git` 父目录下的工作区）。
+- Windows：比较前统一小写，用 `filepath.Rel` 判断包含，避免 `C:\proj` 与 `C:\project` 前缀误判。
 
 ### 3.2 写入（`write`）
 
