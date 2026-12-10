@@ -433,8 +433,24 @@ func TestEveryToolIsAnnotated(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"workspace_status", "list_directory", "search_files", "read_file",
-		"read_project_files", "read_image", "read_handoff"}
+	want := []string{
+		// M1/M2
+		"workspace_status", "list_directory", "search_files", "read_file",
+		"read_project_files", "read_image", "read_handoff",
+		// M3
+		"write_file", "write_project_files", "apply_patch",
+		"delete_file", "list_trash", "restore_file",
+		"git_status", "git_diff", "git_log", "git_exec",
+		"approval_status",
+	}
+	// The tools that change something, and the ones that do not.
+	mutating := map[string]bool{
+		"write_file": true, "write_project_files": true, "apply_patch": true,
+		"delete_file": true, "restore_file": true, "git_exec": true,
+	}
+	destructive := map[string]bool{"delete_file": true, "git_exec": true}
+	openWorld := map[string]bool{"git_exec": true}
+
 	got := map[string]bool{}
 	for _, tool := range res.Tools {
 		got[tool.Name] = true
@@ -446,14 +462,22 @@ func TestEveryToolIsAnnotated(t *testing.T) {
 			t.Errorf("%s has no annotations", tool.Name)
 			continue
 		}
-		if !a.ReadOnlyHint {
-			t.Errorf("%s ReadOnlyHint = false; every M2 tool is read-only", tool.Name)
+		// Every field is written out explicitly: the platform treats a
+		// missing annotation as most dangerous (docs/TOOLS.md §1).
+		if a.DestructiveHint == nil {
+			t.Errorf("%s DestructiveHint is not set", tool.Name)
 		}
-		if a.DestructiveHint == nil || *a.DestructiveHint {
-			t.Errorf("%s DestructiveHint must be explicitly false", tool.Name)
+		if a.OpenWorldHint == nil {
+			t.Errorf("%s OpenWorldHint is not set", tool.Name)
 		}
-		if a.OpenWorldHint == nil || *a.OpenWorldHint {
-			t.Errorf("%s OpenWorldHint must be explicitly false", tool.Name)
+		if a.ReadOnlyHint == mutating[tool.Name] {
+			t.Errorf("%s ReadOnlyHint = %v, want %v", tool.Name, a.ReadOnlyHint, !mutating[tool.Name])
+		}
+		if a.DestructiveHint != nil && *a.DestructiveHint != destructive[tool.Name] {
+			t.Errorf("%s DestructiveHint = %v, want %v", tool.Name, *a.DestructiveHint, destructive[tool.Name])
+		}
+		if a.OpenWorldHint != nil && *a.OpenWorldHint != openWorld[tool.Name] {
+			t.Errorf("%s OpenWorldHint = %v, want %v", tool.Name, *a.OpenWorldHint, openWorld[tool.Name])
 		}
 	}
 	for _, name := range want {

@@ -416,17 +416,27 @@ async function main() {
   ok('tools/list returns 200', list.status === 200, `got ${list.status}`);
   const tools = list.json?.result?.tools || [];
   const expectedTools = ['workspace_status', 'list_directory', 'search_files', 'read_file',
-    'read_project_files', 'read_image', 'read_handoff'];
+    'read_project_files', 'read_image', 'read_handoff',
+    'write_file', 'write_project_files', 'apply_patch',
+    'delete_file', 'list_trash', 'restore_file',
+    'git_status', 'git_diff', 'git_log', 'git_exec', 'approval_status'];
   const listed = tools.map((t) => t.name);
   for (const name of expectedTools) {
     ok(`${name} is listed`, listed.includes(name), listed.join(','));
   }
   // Every tool must carry the full annotation set: the platform treats a
   // missing annotation as most dangerous (docs/TOOLS.md §1).
+  const mutating = new Set(['write_file', 'write_project_files', 'apply_patch',
+    'delete_file', 'restore_file', 'git_exec']);
+  const destructive = new Set(['delete_file', 'git_exec']);
+  const openWorld = new Set(['git_exec']);
   for (const t of tools) {
-    ok(`${t.name} declares readOnlyHint=true`, t.annotations?.readOnlyHint === true, JSON.stringify(t.annotations));
-    ok(`${t.name} declares destructiveHint=false`, t.annotations?.destructiveHint === false);
-    ok(`${t.name} declares openWorldHint=false`, t.annotations?.openWorldHint === false);
+    ok(`${t.name} declares readOnlyHint=${!mutating.has(t.name)}`,
+      t.annotations?.readOnlyHint === !mutating.has(t.name), JSON.stringify(t.annotations));
+    ok(`${t.name} declares destructiveHint=${destructive.has(t.name)}`,
+      t.annotations?.destructiveHint === destructive.has(t.name));
+    ok(`${t.name} declares openWorldHint=${openWorld.has(t.name)}`,
+      t.annotations?.openWorldHint === openWorld.has(t.name));
     ok(`${t.name} has no outputSchema`, t.outputSchema === undefined);
     ok(`${t.name} has a description`, typeof t.description === 'string' && t.description.length > 0);
   }
@@ -488,7 +498,7 @@ async function main() {
     // otherwise they would prove "not found" instead of the guard that is
     // meant to be under test. Make them true rather than assuming a caller
     // supplied a suitable directory.
-    const { mkdirSync, writeFileSync, existsSync, statSync } = await import('node:fs');
+    const { mkdirSync, writeFileSync, existsSync, statSync, readFileSync } = await import('node:fs');
     const { join } = await import('node:path');
     mkdirSync(join(wsPath, '.git'), { recursive: true });
     if (!existsSync(join(wsPath, '.git', 'config'))) {
@@ -648,6 +658,88 @@ async function main() {
       connection_id: connId, workspace_id: 'selftest', permission: 'command', decision: 'allow',
     }));
     ok('command permission cannot be granted in this build', other.status === 400, `got ${other.status}`);
+
+    // ------------------------------------------- M3: write and approval
+    section('10d. Write tools and approval');
+    const deniedWrite = await callTool('write_file', { project: 'selftest', path: 'x.txt', content: 'x\n' });
+    ok('a write is refused while write is deny', deniedWrite.r.json?.result?.isError === true, deniedWrite.text.slice(0, 160));
+    // The message is JSON, so the quotes around the permission are escaped.
+    ok('the refusal names the permission', deniedWrite.text.includes('write') && /write/.test(String(deniedWrite.p?.message || '')),
+      deniedWrite.text.slice(0, 200));
+    ok('nothing was written', !existsSync(join(wsPath, 'x.txt')), 'x.txt exists');
+
+    // Grant write as ask: the call now creates a request and writes nothing.
+    const grantAsk = await panelReq('/api/policies/grant', panelPost({
+      connection_id: connId, workspace_id: 'selftest', permission: 'write', decision: 'ask',
+    }));
+    ok('write permission can be granted as ask', grantAsk.status === 200, grantAsk.text.slice(0, 120));
+
+    const asked = await callTool('write_file', { project: 'selftest', path: 'asked.txt', content: 'pending\n' });
+    ok('an ask decision returns a pending request, not an error', asked.r.json?.result?.isError !== true,
+      asked.text.slice(0, 160));
+    ok('the pending result carries a request id', /^apr_/.test(String(asked.p?.request_id || '')), asked.text.slice(0, 160));
+    ok('the pending result says how to collect the answer', /approval_status/.test(String(asked.p?.next_step || '')),
+      asked.text.slice(0, 200));
+    ok('nothing was written before the decision', !existsSync(join(wsPath, 'asked.txt')), 'asked.txt exists');
+
+    const pending = await panelReq('/api/approvals');
+    const waiting = pending.json?.approvals || [];
+    ok('the panel lists the pending request', waiting.length === 1, JSON.stringify(waiting).slice(0, 200));
+    ok('the card shows the diff', typeof waiting[0]?.diff === 'string' && waiting[0].diff.length > 0,
+      JSON.stringify(waiting[0]?.diff || '').slice(0, 120));
+    ok('the card shows what would change', typeof waiting[0]?.impact === 'string' && waiting[0].impact.length > 0);
+
+    // A decision the card did not offer must be refused.
+    const notOffered = await panelReq('/api/approvals/decide', panelPost({
+      id: waiting[0].id, decision: 'allow_similar',
+    }));
+    ok('a decision the card did not offer is refused', notOffered.status === 400, `got ${notOffered.status}`);
+
+    const decided = await panelReq('/api/approvals/decide', panelPost({
+      id: waiting[0].id, decision: 'allow_once',
+    }));
+    ok('the owner can approve the request', decided.status === 200 && decided.json?.decided === true,
+      decided.text.slice(0, 160));
+
+    // The model collects the result, which carries the change out.
+    const collected = await callTool('approval_status', { request_id: String(asked.p?.request_id) });
+    ok('approval_status reports the approval', collected.p?.status === 'approved', collected.text.slice(0, 200));
+    ok('the approved write was carried out', existsSync(join(wsPath, 'asked.txt')), 'asked.txt missing');
+    ok('the file has the content that was approved',
+      readFileSync(join(wsPath, 'asked.txt'), 'utf8') === 'pending\n', 'content differs');
+
+    // A refused request writes nothing.
+    const refused = await callTool('write_file', { project: 'selftest', path: 'refused.txt', content: 'no\n' });
+    const refusedId = String(refused.p?.request_id || '');
+    const deny = await panelReq('/api/approvals/decide', panelPost({ id: refusedId, decision: 'deny' }));
+    ok('the owner can refuse a request', deny.status === 200, deny.text.slice(0, 160));
+    const afterDeny = await callTool('approval_status', { request_id: refusedId });
+    ok('a refused request reports denied', afterDeny.p?.status === 'denied', afterDeny.text.slice(0, 200));
+    ok('a refused request wrote nothing', !existsSync(join(wsPath, 'refused.txt')), 'refused.txt exists');
+
+    // Grant write as allow: the change happens without a card.
+    await panelReq('/api/policies/grant', panelPost({
+      connection_id: connId, workspace_id: 'selftest', permission: 'write', decision: 'allow',
+    }));
+    const direct = await callTool('write_file', { project: 'selftest', path: 'direct.txt', content: 'direct\n' });
+    ok('an allow decision writes without a card', direct.r.json?.result?.isError !== true, direct.text.slice(0, 160));
+    ok('the file was written', readFileSync(join(wsPath, 'direct.txt'), 'utf8') === 'direct\n');
+    ok('the result carries a diff', typeof direct.p?.diff === 'string' && direct.p.diff.includes('+direct'),
+      String(direct.p?.diff).slice(0, 120));
+
+    // A conflict is refused rather than overwriting.
+    const stale = { exists: true, size: 1, mtime_ns: 0, hash: 'deadbeef' };
+    const conflict = await callTool('write_file', {
+      project: 'selftest', path: 'direct.txt', content: 'mine\n', expected_state: stale, overwrite: true,
+    });
+    ok('a stale expected_state is refused', /save_conflict/.test(conflict.text), conflict.text.slice(0, 200));
+    ok('the file was not overwritten', readFileSync(join(wsPath, 'direct.txt'), 'utf8') === 'direct\n');
+
+    // push never becomes allow.
+    const pushGrant = await panelReq('/api/policies/grant', panelPost({
+      connection_id: connId, workspace_id: 'selftest', permission: 'push', decision: 'allow',
+    }));
+    ok('push cannot be granted as allow', pushGrant.json?.decision === 'ask', pushGrant.text.slice(0, 160));
 
     const revoke = await panelReq('/api/policies/revoke', panelPost({ connection_id: connId, workspace_id: 'selftest' }));
     ok('grant can be revoked', revoke.status === 200);

@@ -29,11 +29,18 @@ type Server struct {
 	store  *store.Store
 	policy *policy.Engine
 	mcp    *mcp.Server
+	// events notifies the panel that something needs the owner. It is nil when
+	// the bridge runs without a panel, which the tests use.
+	events Publisher
+	// actions carries out an approved request, keyed by the action name the
+	// approval was created under. Execution lives in one place, after the
+	// decision, so nothing runs before the owner has seen it.
+	actions map[string]actionFunc
 }
 
 // New builds the MCP server and registers tools.
 func New(cfg *config.Config, s *store.Store, p *policy.Engine, version string) *Server {
-	srv := &Server{cfg: cfg, store: s, policy: p}
+	srv := &Server{cfg: cfg, store: s, policy: p, actions: map[string]actionFunc{}}
 	srv.mcp = mcp.NewServer(
 		&mcp.Implementation{Name: "cyrene-bridge", Title: "Cyrene Bridge", Version: version},
 		&mcp.ServerOptions{
@@ -44,6 +51,10 @@ func New(cfg *config.Config, s *store.Store, p *policy.Engine, version string) *
 	srv.registerTools()
 	return srv
 }
+
+// SetPublisher attaches the panel's event channel, so an approval request
+// reaches the owner as soon as it is created rather than at the next poll.
+func (s *Server) SetPublisher(p Publisher) { s.events = p }
 
 // Handler returns the Streamable HTTP handler for /mcp.
 //
@@ -71,8 +82,8 @@ func (s *Server) Handler() http.Handler {
 // registerTools registers every tool this build exposes.
 //
 // M1 shipped workspace_status alone so the link could be proven end to end.
-// M2 adds the read-only workspace tools; each one goes through
-// resolveWorkspace, which enforces the policy before touching a path.
+// M2 added the read-only workspace tools. M3 adds the write tools, which run
+// only after the owner has decided on the approval the call created.
 func (s *Server) registerTools() {
 	mcp.AddTool(s.mcp, &mcp.Tool{
 		Name:        "workspace_status",
@@ -82,6 +93,21 @@ func (s *Server) registerTools() {
 	}, s.handleWorkspaceStatus)
 
 	s.registerReadTools()
+	s.registerWriteTools()
+	s.registerPatchTools()
+	s.registerDeleteTools()
+	s.registerGitTools()
+	s.registerApprovalTools()
+
+	// The action table is what an approved request is dispatched through. An
+	// action that is not in it cannot be carried out, so a stale or forged
+	// approval record names nothing that runs.
+	s.actions["write_file"] = runWriteFile
+	s.actions["write_project_files"] = runWriteProjectFiles
+	s.actions["apply_patch"] = runApplyPatch
+	s.actions["delete_file"] = runDeleteFile
+	s.actions["restore_file"] = runRestoreFile
+	s.actions["git_exec"] = runGitExec
 }
 
 // emptyInput takes no parameters. It is a struct (not `any`) so the SDK

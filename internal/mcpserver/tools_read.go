@@ -12,45 +12,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/arisvia/cyrene-bridge/internal/policy"
 	"github.com/arisvia/cyrene-bridge/internal/store"
 	"github.com/arisvia/cyrene-bridge/internal/workspace"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
-
-// resolveWorkspace is the single gate every read tool passes through: it
-// checks the policy, then resolves the workspace root. A handler that skips it
-// would be a way around the permission model, so none does.
-func (s *Server) resolveWorkspace(ctx context.Context, connID, project, tool string) (*workspace.Guard, store.Workspace, error) {
-	if connID == "" {
-		return nil, store.Workspace{}, errors.New("no connection identity is attached to this call")
-	}
-	project = strings.TrimSpace(project)
-	if project == "" {
-		return nil, store.Workspace{}, errors.New("project is required; call workspace_status to see the valid names")
-	}
-
-	// The policy check comes first, and against the workspace row rather than
-	// the path: a connection must not learn that a workspace exists by
-	// guessing its name.
-	decision := s.policy.Check(ctx, connID, project, store.PermRead)
-	if decision != policy.Allow {
-		return nil, store.Workspace{}, errDenied{policy.DenialMessage(connID, project, store.PermRead, tool)}
-	}
-	ws, err := s.store.GetWorkspace(ctx, project)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			// Same answer as a denial: the name is not usable either way.
-			return nil, store.Workspace{}, errDenied{policy.DenialMessage(connID, project, store.PermRead, tool)}
-		}
-		return nil, store.Workspace{}, fmt.Errorf("the workspace registry could not be read: %w", err)
-	}
-	g, err := workspace.New(ws.Path, s.cfg.DataDir)
-	if err != nil {
-		return nil, store.Workspace{}, fmt.Errorf("workspace %q is not usable: %w", project, err)
-	}
-	return g, *ws, nil
-}
 
 // errDenied carries a policy denial so the handler can report it as a refusal
 // rather than as a server error.

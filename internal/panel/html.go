@@ -37,6 +37,12 @@ code{font-family:ui-monospace,Consolas,monospace;font-size:.85rem;word-break:bre
 .empty{color:var(--muted);padding:.5rem 0}
 #toast{position:fixed;right:1rem;bottom:1rem;background:var(--accent);color:var(--bg);padding:.5rem .9rem;border-radius:.4rem;opacity:0;transition:opacity .2s;pointer-events:none}
 #toast.show{opacity:1}
+.card{border:1px solid var(--line);border-radius:.5rem;padding:.8rem .9rem;margin-bottom:.7rem;background:var(--bg)}
+.card p{margin:.35rem 0}
+.card .row{gap:.4rem}
+/* A diff is shown in a fixed-width block so added and removed lines line up. */
+.diff{font-family:ui-monospace,Consolas,monospace;font-size:.8rem;line-height:1.45;max-height:24rem;overflow:auto;background:var(--card);border:1px solid var(--line);border-radius:.4rem;padding:.6rem;margin:.5rem 0 0;white-space:pre;word-break:normal}
+details summary{cursor:pointer;color:var(--muted);font-size:.85rem;margin-top:.4rem}
 </style>
 </head>
 <body>
@@ -54,6 +60,11 @@ code{font-family:ui-monospace,Consolas,monospace;font-size:.85rem;word-break:bre
 </section>
 
 <div id="app" hidden>
+<section id="approvalSection" hidden>
+<h2>待审批 <span class="pill warn" id="approvalCount">0</span></h2>
+<div id="approvals"></div>
+</section>
+
 <section>
 <h2>配对窗口</h2>
 <div class="row">
@@ -152,21 +163,63 @@ function render(){
   const cs = status.connections || [];
   if (!cs.length) { $('connections').innerHTML = '<div class="empty">还没有连接。</div>'; }
   else {
+    // M3 opens write, delete and push alongside read. push never becomes
+    // allow, so its select offers only deny and ask.
+    const perms = [
+      { key: 'read', label: 'read', opts: ['deny', 'ask', 'allow'] },
+      { key: 'write', label: 'write', opts: ['deny', 'ask', 'allow'] },
+      { key: 'delete', label: 'delete', opts: ['deny', 'ask', 'allow'] },
+      { key: 'push', label: 'push', opts: ['deny', 'ask'] },
+    ];
     $('connections').innerHTML = cs.map(c => {
       const pol = (status.policies && status.policies[c.id]) || [];
       const rows = ws.map(w => {
         const p = pol.find(x => x.workspace_id === w.id);
-        const val = p ? p.read : 'deny';
-        return '<tr><td><code>' + esc(w.id) + '</code></td><td>' +
-          '<select data-conn="' + esc(c.id) + '" data-ws="' + esc(w.id) + '">' +
-          ['deny','allow'].map(d => '<option value="' + d + '"' + (val === d ? ' selected' : '') + '>' + d + '</option>').join('') +
-          '</select></td><td>' + (p ? 'rev ' + p.revision + ' · ' + fmtTime(p.granted_at) : '<span class="muted">未授权</span>') + '</td></tr>';
+        const cells = perms.map(perm => {
+          const val = p ? (p[perm.key] || 'deny') : 'deny';
+          return '<td><select data-conn="' + esc(c.id) + '" data-ws="' + esc(w.id) + '" data-perm="' + perm.key + '">' +
+            perm.opts.map(d => '<option value="' + d + '"' + (val === d ? ' selected' : '') + '>' + d + '</option>').join('') +
+            '</select></td>';
+        }).join('');
+        return '<tr><td><code>' + esc(w.id) + '</code></td>' + cells +
+          '<td>' + (p ? 'rev ' + p.revision + ' · ' + fmtTime(p.granted_at) : '<span class="muted">未授权</span>') + '</td></tr>';
       }).join('');
       return '<div style="margin-bottom:1rem"><div class="row" style="margin-bottom:.4rem"><code>' + esc(c.id) +
-        '</code><span class="pill">read 权限</span><button class="danger" data-revoke-conn="' + esc(c.id) + '">断开连接</button></div>' +
-        '<table><tr><th>工作区</th><th>read</th><th>授权信息</th></tr>' + (rows || '<tr><td colspan="3" class="empty">先登记工作区</td></tr>') + '</table></div>';
+        '</code><button class="danger" data-revoke-conn="' + esc(c.id) + '">断开连接</button></div>' +
+        '<table><tr><th>工作区</th>' + perms.map(p => '<th>' + p.label + '</th>').join('') +
+        '<th>授权信息</th></tr>' + (rows || '<tr><td colspan="6" class="empty">先登记工作区</td></tr>') + '</table></div>';
     }).join('');
   }
+}
+
+// The approval card shows what is waiting, so the owner decides on the actual
+// change rather than on a description of it.
+function renderApproval(a) {
+  const risk = a.risk === 'high' ? 'bad' : 'warn';
+  const targets = (a.targets || []).map(t => '<code>' + esc(t) + '</code>').join(' ');
+  const diff = a.diff ? '<details><summary>查看变更</summary><pre class="diff">' + esc(a.diff) + '</pre></details>' : '';
+  const cmd = a.command ? '<p><span class="muted">命令：</span><code>' + esc(a.command) + '</code></p>' : '';
+  const buttons = (a.allow_options || []).map(opt => {
+    const label = { allow_once: '允许这一次', allow_similar: '允许同类', allow_all: '以后都允许', deny: '拒绝', cancel: '取消' }[opt] || opt;
+    const cls = opt === 'deny' || opt === 'cancel' ? 'danger' : (opt === 'allow_all' ? 'primary' : '');
+    return '<button class="' + cls + '" data-approve="' + esc(a.id) + '" data-decision="' + esc(opt) + '">' + label + '</button>';
+  }).join(' ');
+  return '<div class="card" data-approval="' + esc(a.id) + '">' +
+    '<div class="row" style="margin-bottom:.4rem"><span class="pill ' + risk + '">' + esc(a.risk) + '</span>' +
+    '<strong>' + esc(a.action) + '</strong><span class="muted">' + esc(a.permission_key) + ' · ' +
+    esc((a.connection_id || '').slice(0, 12)) + ' · ' + esc(a.workspace_id) + '</span></div>' +
+    '<p>' + esc(a.impact || '') + '</p><p>' + targets + '</p>' + cmd + diff +
+    '<div class="row" style="margin-top:.6rem">' + buttons + '</div></div>';
+}
+
+async function refreshApprovals(){
+  try {
+    const d = await api('/api/approvals');
+    const list = d.approvals || [];
+    $('approvalSection').hidden = list.length === 0;
+    $('approvalCount').textContent = String(list.length);
+    $('approvals').innerHTML = list.map(renderApproval).join('');
+  } catch (e) {}
 }
 
 async function refresh(){
@@ -208,16 +261,31 @@ document.addEventListener('click', async (ev) => {
     await api('/api/connections/revoke', {connection_id: t.dataset.revokeConn});
     await refresh();
   }
+  if (t.dataset && t.dataset.approve) {
+    // A decision is taken once: the button goes away as soon as the request
+    // leaves the pending list, so a double click cannot answer twice.
+    const id = t.dataset.approve;
+    t.disabled = true;
+    try {
+      await api('/api/approvals/decide', {id, decision: t.dataset.decision});
+      toast(t.dataset.decision === 'deny' ? '已拒绝' : '已批准');
+    } catch (e) {
+      t.disabled = false;
+    }
+    await refreshApprovals();
+    await refresh();
+    await refreshAudit();
+  }
 });
 document.addEventListener('change', async (ev) => {
   const t = ev.target;
   if (t.dataset && t.dataset.conn) {
-    const permission = 'read';
-    if (t.value === 'deny') {
-      await api('/api/policies/revoke', {connection_id: t.dataset.conn, workspace_id: t.dataset.ws});
-    } else {
-      await api('/api/policies/grant', {connection_id: t.dataset.conn, workspace_id: t.dataset.ws, permission, decision: t.value});
-    }
+    // Setting a permission to deny writes the row rather than deleting it, so
+    // the other keys keep whatever they were granted.
+    await api('/api/policies/grant', {
+      connection_id: t.dataset.conn, workspace_id: t.dataset.ws,
+      permission: t.dataset.perm, decision: t.value,
+    });
     await refresh();
   }
 });
@@ -229,13 +297,18 @@ function connectEvents(){
   for (const name of ['pairing','pairing_approved','pairing_rejected','policy','policy_revoked','workspace','connection_revoked']) {
     es.addEventListener(name, () => { refresh(); refreshAudit(); });
   }
+  // An approval card appears as soon as the request is created, and leaves
+  // as soon as it is decided.
+  for (const name of ['approval','approval_decided']) {
+    es.addEventListener(name, () => { refreshApprovals(); refreshAudit(); });
+  }
 }
 
 $('btnLogin').onclick = async () => {
   try {
     await api('/api/login', {password: $('password').value});
     $('password').value = '';
-    showApp(); await refresh(); await refreshAudit(); connectEvents();
+    showApp(); await refresh(); await refreshAudit(); await refreshApprovals(); connectEvents();
   } catch (e) { /* the toast already reported it */ }
 };
 $('password').addEventListener('keydown', (ev) => { if (ev.key === 'Enter') $('btnLogin').click(); });

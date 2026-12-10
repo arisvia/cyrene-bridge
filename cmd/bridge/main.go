@@ -64,6 +64,10 @@ func run() error {
 		return err
 	}
 	panelSrv := panel.New(cfg, st, panelAuth)
+	// The tool layer tells the panel when something needs the owner, so an
+	// approval card appears as soon as the request is created rather than at
+	// the next poll.
+	mcpSrv.SetPublisher(panelSrv.Events())
 
 	mux := http.NewServeMux()
 

@@ -55,6 +55,10 @@ func (p *Server) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/workspaces", p.requireSession(p.handleAddWorkspace))
 	mux.HandleFunc("POST /api/connections/revoke", p.requireSession(p.handleRevokeConnection))
 	mux.HandleFunc("GET /api/audit", p.requireSession(p.handleAudit))
+	// Approvals. The panel is where the owner confirms a change, so these
+	// carry the same session and CSRF requirements as a policy change.
+	mux.HandleFunc("GET /api/approvals", p.requireSession(p.handleApprovals))
+	mux.HandleFunc("POST /api/approvals/decide", p.requireSession(p.handleApprovalDecide))
 }
 
 // local rejects anything that did not really originate on this machine.
@@ -405,23 +409,35 @@ func (p *Server) handleGrant(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusNotFound, "unknown_workspace", "no such workspace is registered")
 		return
 	}
-	// M1 only opens the read key. Write, delete, push and command stay deny
-	// until their milestones land (docs/NEXT.md decision 4).
-	if body.Permission != store.PermRead {
+	// M3 opens write, delete and push. Command execution is M4, so `command`
+	// stays deny however it is asked for (docs/NEXT.md decision 4).
+	if body.Permission == store.PermCommand {
 		fail(w, http.StatusBadRequest, "not_available",
-			"only the \"read\" permission can be granted in this build; write, delete, push and command remain deny")
+			"the \"command\" permission is not available in this build; command execution arrives with a later milestone")
 		return
+	}
+	// push is the one permission that cannot be undone from the working tree,
+	// so it never becomes allow: it stays at ask, which means every push is
+	// confirmed on its own card.
+	if body.Permission == store.PermPush && body.Decision == store.DecisionAllow {
+		body.Decision = store.DecisionAsk
 	}
 	rev, err := p.store.GrantPermission(r.Context(), body.ConnectionID, body.WorkspaceID, body.Permission, body.Decision)
 	if err != nil {
 		fail(w, http.StatusBadRequest, "bad_request", err.Error())
 		return
 	}
+	// Changing a permission invalidates what was waiting on the old one, so a
+	// request approved under the previous grant cannot run under this one.
+	if err := p.store.MarkStale(r.Context(), body.ConnectionID, body.WorkspaceID, body.Permission); err != nil {
+		fail(w, http.StatusInternalServerError, "unavailable", "the grant was made but pending requests could not be invalidated")
+		return
+	}
 	p.events.Publish("policy", map[string]string{
 		"connection_id": body.ConnectionID, "workspace_id": body.WorkspaceID,
 		"permission": body.Permission, "decision": body.Decision,
 	})
-	util.WriteJSON(w, http.StatusOK, map[string]any{"granted": true, "revision": rev})
+	util.WriteJSON(w, http.StatusOK, map[string]any{"granted": true, "revision": rev, "decision": body.Decision})
 }
 
 func (p *Server) handleRevoke(w http.ResponseWriter, r *http.Request) {
@@ -487,8 +503,99 @@ func (p *Server) handleRevokeConnection(w http.ResponseWriter, r *http.Request) 
 		fail(w, http.StatusInternalServerError, "unavailable", "could not revoke the connection")
 		return
 	}
+	// What the connection was waiting to do must not survive it.
+	if err := p.store.MarkStaleForConnection(r.Context(), body.ConnectionID); err != nil {
+		fail(w, http.StatusInternalServerError, "unavailable", "the connection was revoked but its pending requests could not be invalidated")
+		return
+	}
 	p.events.Publish("connection_revoked", map[string]string{"connection_id": body.ConnectionID})
 	util.WriteJSON(w, http.StatusOK, map[string]any{"revoked": true})
+}
+
+// --------------------------------------------------------------- approvals
+
+func (p *Server) handleApprovals(w http.ResponseWriter, r *http.Request) {
+	// A request nobody answered in time is expired before the list is built,
+	// so the panel never shows one that has really lapsed.
+	if err := p.store.ExpireApprovals(r.Context()); err != nil {
+		fail(w, http.StatusInternalServerError, "unavailable", "could not expire stale requests")
+		return
+	}
+	list, err := p.store.ListPendingApprovals(r.Context())
+	if err != nil {
+		fail(w, http.StatusInternalServerError, "unavailable", "approvals unreadable")
+		return
+	}
+	if list == nil {
+		list = []store.Approval{}
+	}
+	util.WriteJSON(w, http.StatusOK, map[string]any{"approvals": list})
+}
+
+func (p *Server) handleApprovalDecide(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ID       string `json:"id"`
+		Decision string `json:"decision"`
+	}
+	if !decode(w, r, &body) {
+		return
+	}
+	if body.ID == "" || body.Decision == "" {
+		fail(w, http.StatusBadRequest, "bad_request", "id and decision are required")
+		return
+	}
+	a, err := p.store.GetApproval(r.Context(), body.ID)
+	if err != nil {
+		fail(w, http.StatusNotFound, "unknown_approval", "no such approval request")
+		return
+	}
+	if a.Status != store.ApprovalPending {
+		fail(w, http.StatusConflict, "not_pending",
+			"this request was already "+a.Status+" and cannot be decided again")
+		return
+	}
+	// Only the decisions the request itself offered may be taken, so a card
+	// that shows "allow once" cannot be answered with "allow all" by a
+	// hand-made request.
+	allowed := false
+	for _, opt := range a.AllowOptions {
+		if opt == body.Decision {
+			allowed = true
+			break
+		}
+	}
+	if !allowed {
+		fail(w, http.StatusBadRequest, "decision_not_offered",
+			"this request does not offer the decision "+body.Decision)
+		return
+	}
+
+	// allow_all turns the permission itself to allow, which is a policy change
+	// and invalidates the other requests waiting on it.
+	if body.Decision == store.ApprovalAllowAll {
+		if _, err := p.store.GrantPermission(r.Context(), a.ConnectionID, a.WorkspaceID,
+			a.PermissionKey, store.DecisionAllow); err != nil {
+			fail(w, http.StatusInternalServerError, "unavailable", "could not widen the permission")
+			return
+		}
+		if err := p.store.MarkStale(r.Context(), a.ConnectionID, a.WorkspaceID, a.PermissionKey); err != nil {
+			fail(w, http.StatusInternalServerError, "unavailable", "could not invalidate the other pending requests")
+			return
+		}
+	}
+
+	if err := p.store.DecideApproval(r.Context(), body.ID, body.Decision, "", a.PolicyRevision); err != nil {
+		if errors.Is(err, store.ErrApprovalNotPending) {
+			fail(w, http.StatusConflict, "not_pending", "this request was decided by something else first")
+			return
+		}
+		fail(w, http.StatusInternalServerError, "unavailable", "the decision could not be recorded")
+		return
+	}
+	p.events.Publish("approval_decided", map[string]string{
+		"id": body.ID, "decision": body.Decision, "connection_id": a.ConnectionID,
+	})
+	util.WriteJSON(w, http.StatusOK, map[string]any{"decided": true, "decision": body.Decision})
 }
 
 // ------------------------------------------------------------------ audit
