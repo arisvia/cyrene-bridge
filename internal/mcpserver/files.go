@@ -260,6 +260,11 @@ type fileContent struct {
 	// Content carries line numbers so the model can quote a position without a
 	// second call to find it.
 	Content string `json:"content"`
+	// State is what write_file and apply_patch compare against, so a file that
+	// changed on disk since this read is refused rather than overwritten. It
+	// is reported on every read, including a partial one, because a change to
+	// the part that was read still has to be detectable.
+	State *fileState `json:"state,omitempty"`
 }
 
 // readTextFile reads a file, or a line range of it.
@@ -281,10 +286,25 @@ func readTextFile(path, rel string, startLine, endLine int) (fileContent, error)
 		return fileContent{}, fmt.Errorf("not a regular file")
 	}
 
-	if startLine <= 0 && endLine <= 0 {
-		return readWholeFile(path, rel, info)
+	// The state is taken once, before the content is read, so the value the
+	// model gets back describes the file it was shown. A write that passes it
+	// back is then refused if the file changed in between.
+	state, err := snapshotFile(path)
+	if err != nil {
+		return fileContent{}, err
 	}
-	return readLineRange(path, rel, info, startLine, endLine)
+
+	var out fileContent
+	if startLine <= 0 && endLine <= 0 {
+		out, err = readWholeFile(path, rel, info)
+	} else {
+		out, err = readLineRange(path, rel, info, startLine, endLine)
+	}
+	if err != nil {
+		return fileContent{}, err
+	}
+	out.State = &state
+	return out, nil
 }
 
 // readWholeFile loads a file whole, up to maxFileBytes.

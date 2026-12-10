@@ -303,7 +303,22 @@ func (s *Server) applyDecision(ctx context.Context, connID, project string, g *g
 			"next_step": "Report this to the user.",
 		}, true), nil
 	}
-	res, err := run(ctx, s, connID, project, g, *claimed)
+	// The permission is checked again here, against the policy as it is now
+	// rather than as it was when the request was created. A grant can be
+	// revoked while the turn is waiting for the owner, and an approval must
+	// not outlive the permission it was granted under.
+	fresh, err := s.checkGate(ctx, connID, project, claimed.PermissionKey, claimed.Action)
+	if err != nil {
+		_ = s.store.FailExecution(ctx, claimed.ID, "the permission was withdrawn before the change ran")
+		s.auditRisk(ctx, connID, project, req.Action, req.PermKey, req.Risk,
+			"permission withdrawn", "denied", a.ID)
+		return jsonResult(map[string]any{
+			"status": "denied", "tool": req.Action, "request_id": a.ID,
+			"message":   "The permission for this workspace was withdrawn before the change could run.",
+			"next_step": "Ask the owner to grant it again, then call the tool once more.",
+		}, true), nil
+	}
+	res, err := run(ctx, s, connID, project, fresh, *claimed)
 	if err != nil {
 		_ = s.store.FailExecution(ctx, claimed.ID, safeErrorText(err))
 		s.auditRisk(ctx, connID, project, req.Action, req.PermKey, req.Risk, "execution failed", "error", a.ID)

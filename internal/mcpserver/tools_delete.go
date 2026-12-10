@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -176,20 +177,44 @@ func (s *Server) moveToTrash(ctx context.Context, workspaceID, rel, abs string) 
 	}, nil
 }
 
-// moveFile renames, falling back to copy-and-remove when the rename crosses a
+// moveFile renames, falling back to a streamed copy when the rename crosses a
 // volume boundary.
+//
+// The fallback streams rather than reading the whole file, because on Windows a
+// workspace on a different volume than the state directory makes the rename
+// fail every time: that is the normal path, not the rare one, and a
+// multi-gigabyte file would otherwise be loaded into memory.
 func moveFile(src, dst string) error {
 	if err := os.Rename(src, dst); err == nil {
 		return nil
 	}
-	data, err := os.ReadFile(src)
+	in, err := os.Open(src)
 	if err != nil {
 		return fmt.Errorf("the file could not be read: %w", err)
 	}
-	if err := os.WriteFile(dst, data, 0o600); err != nil {
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
 		return fmt.Errorf("the file could not be moved: %w", err)
 	}
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		_ = os.Remove(dst)
+		return fmt.Errorf("the file could not be copied: %w", err)
+	}
+	if err := out.Sync(); err != nil {
+		out.Close()
+		_ = os.Remove(dst)
+		return fmt.Errorf("the copy could not be flushed: %w", err)
+	}
+	if err := out.Close(); err != nil {
+		_ = os.Remove(dst)
+		return fmt.Errorf("the copy could not be closed: %w", err)
+	}
 	if err := os.Remove(src); err != nil {
+		// The copy exists but the original does not go away. Remove the copy
+		// so the trash does not hold a file nothing can restore.
+		_ = os.Remove(dst)
 		return fmt.Errorf("the original could not be removed after the copy: %w", err)
 	}
 	return nil
@@ -262,7 +287,7 @@ func (s *Server) handleRestoreFile(ctx context.Context, req *mcp.CallToolRequest
 	}
 
 	if g.decision == policy.Allow {
-		if err := restoreFromTrash(dest, entry); err != nil {
+		if err := s.restoreFromTrash(dest, entry); err != nil {
 			return toolError(tool, err), nil, nil
 		}
 		_ = s.store.DeleteTrash(ctx, entry.ID)
@@ -273,11 +298,14 @@ func (s *Server) handleRestoreFile(ctx context.Context, req *mcp.CallToolRequest
 	res, err := s.requestApproval(ctx, connID, in.Project, g, approvalRequest{
 		Action:  tool,
 		PermKey: store.PermDelete,
-		Risk:    "normal",
+		Risk:    "high",
 		Targets: []string{entry.OrigPath},
 		Payload: restorePayload{TrashID: entry.ID},
 		Impact:  fmt.Sprintf("puts %s back where it was", entry.OrigPath),
-		Options: []string{store.ApprovalAllowOnce, store.ApprovalAllowAll, store.ApprovalDeny},
+		// A restore runs under the delete key, so offering "allow all" here
+		// would let one click turn every future deletion into an unconfirmed
+		// one. Only this request is approved.
+		Options: []string{store.ApprovalAllowOnce, store.ApprovalDeny},
 	})
 	if err != nil {
 		return toolError(tool, err), nil, nil
@@ -291,14 +319,26 @@ type restorePayload struct {
 
 // restoreFromTrash puts a file back, refusing to overwrite something that has
 // appeared at the original path in the meantime.
-func restoreFromTrash(dest string, entry *store.TrashEntry) error {
+//
+// The source path is checked against this workspace's trash directory rather
+// than trusted from the record: a tampered row must not turn a restore into a
+// way to move an arbitrary file into the workspace.
+func (s *Server) restoreFromTrash(dest string, entry *store.TrashEntry) error {
 	if _, err := os.Stat(dest); err == nil {
 		return fmt.Errorf("%s already exists, so the file was not restored", entry.OrigPath)
+	}
+	root := s.trashRoot(entry.WorkspaceID)
+	src := filepath.Clean(entry.TrashPath)
+	if !strings.EqualFold(src, root) && !strings.HasPrefix(strings.ToLower(src), strings.ToLower(root)+string(filepath.Separator)) {
+		return fmt.Errorf("the trash entry does not point into this workspace's trash")
+	}
+	if _, err := os.Stat(src); err != nil {
+		return fmt.Errorf("the trashed file is gone: %w", err)
 	}
 	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
 		return fmt.Errorf("the directory could not be created: %w", err)
 	}
-	return moveFile(entry.TrashPath, dest)
+	return moveFile(src, dest)
 }
 
 func runRestoreFile(ctx context.Context, s *Server, connID, project string, g *gate, a store.Approval) (*mcp.CallToolResult, error) {
@@ -314,7 +354,7 @@ func runRestoreFile(ctx context.Context, s *Server, connID, project string, g *g
 	if err != nil {
 		return nil, err
 	}
-	if err := restoreFromTrash(dest, entry); err != nil {
+	if err := s.restoreFromTrash(dest, entry); err != nil {
 		return nil, err
 	}
 	_ = s.store.DeleteTrash(ctx, entry.ID)

@@ -456,6 +456,14 @@ func (p *Server) handleRevoke(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusInternalServerError, "unavailable", "could not revoke the grant")
 		return
 	}
+	// Revoking the grant invalidates what was waiting on it. Without this a
+	// request created under the old grant stays pending, and approving it
+	// afterwards would carry the change out with no permission left.
+	if err := p.store.MarkStaleForWorkspace(r.Context(), body.ConnectionID, body.WorkspaceID); err != nil {
+		fail(w, http.StatusInternalServerError, "unavailable",
+			"the grant was revoked but its pending requests could not be invalidated")
+		return
+	}
 	p.events.Publish("policy_revoked", map[string]string{
 		"connection_id": body.ConnectionID, "workspace_id": body.WorkspaceID,
 	})
@@ -570,9 +578,30 @@ func (p *Server) handleApprovalDecide(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// allow_all turns the permission itself to allow, which is a policy change
-	// and invalidates the other requests waiting on it.
+	// The decision is recorded first, so the request being decided is out of
+	// the pending set before anything invalidates it. Widen-then-invalidate
+	// would mark this very request stale, return 409 to the panel and leave
+	// the grant widened with the change never carried out.
+	if err := p.store.DecideApproval(r.Context(), body.ID, body.Decision, "", a.PolicyRevision); err != nil {
+		if errors.Is(err, store.ErrApprovalNotPending) {
+			fail(w, http.StatusConflict, "not_pending", "this request was decided by something else first")
+			return
+		}
+		fail(w, http.StatusInternalServerError, "unavailable", "the decision could not be recorded")
+		return
+	}
+
+	// allow_all also turns the permission itself to allow, which is a policy
+	// change and invalidates whatever else was waiting on it. The clamps the
+	// grant endpoint applies apply here too: command stays unavailable and
+	// push never becomes allow.
 	if body.Decision == store.ApprovalAllowAll {
+		if a.PermissionKey == store.PermCommand || a.PermissionKey == store.PermPush {
+			// The card must not have offered it; refuse rather than widen.
+			fail(w, http.StatusBadRequest, "not_available",
+				"the "+a.PermissionKey+" permission cannot be widened to allow")
+			return
+		}
 		if _, err := p.store.GrantPermission(r.Context(), a.ConnectionID, a.WorkspaceID,
 			a.PermissionKey, store.DecisionAllow); err != nil {
 			fail(w, http.StatusInternalServerError, "unavailable", "could not widen the permission")
@@ -582,15 +611,6 @@ func (p *Server) handleApprovalDecide(w http.ResponseWriter, r *http.Request) {
 			fail(w, http.StatusInternalServerError, "unavailable", "could not invalidate the other pending requests")
 			return
 		}
-	}
-
-	if err := p.store.DecideApproval(r.Context(), body.ID, body.Decision, "", a.PolicyRevision); err != nil {
-		if errors.Is(err, store.ErrApprovalNotPending) {
-			fail(w, http.StatusConflict, "not_pending", "this request was decided by something else first")
-			return
-		}
-		fail(w, http.StatusInternalServerError, "unavailable", "the decision could not be recorded")
-		return
 	}
 	p.events.Publish("approval_decided", map[string]string{
 		"id": body.ID, "decision": body.Decision, "connection_id": a.ConnectionID,

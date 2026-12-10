@@ -251,7 +251,12 @@ func isScheme(s string) bool {
 // checkProtected refuses paths that are inside the workspace but must never be
 // read through a tool.
 func (g *Guard) checkProtected(real string) error {
-	if g.dataDir != "" && isWithin(lower(g.dataDir), lower(real)) {
+	// Win32 ignores trailing dots and spaces in a path component, so ".git."
+	// and ".git " open ".git". The name is normalised here rather than at each
+	// call site, because a caller that builds a path itself (a file that does
+	// not exist yet) never goes through resolveLinks.
+	normalised := normaliseComponents(real)
+	if g.dataDir != "" && isWithin(lower(g.dataDir), lower(normalised)) {
 		return fmt.Errorf("%w: the bridge state directory is not readable", ErrProtectedPath)
 	}
 	// A Git directory holds configuration that may embed credentials in remote
@@ -261,7 +266,7 @@ func (g *Guard) checkProtected(real string) error {
 	// The test is against the path relative to the workspace root: splitting
 	// the absolute path would also refuse a workspace that merely lives under a
 	// directory named .git, which is legal.
-	rel, err := filepath.Rel(g.root, real)
+	rel, err := filepath.Rel(g.root, normalised)
 	if err != nil {
 		return fmt.Errorf("%w: path is not relative to the workspace", ErrProtectedPath)
 	}

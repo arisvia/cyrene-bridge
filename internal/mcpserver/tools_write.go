@@ -177,7 +177,15 @@ func resolveForCreate(g *workspace.Guard, rel string) (string, error) {
 	if err != nil || !info.IsDir() {
 		return "", fmt.Errorf("%q is not a directory", parent)
 	}
-	return filepath.Join(resolvedParent, base), nil
+	dest := filepath.Join(resolvedParent, base)
+	// The path does not exist yet, so Resolve never saw it and its protected
+	// check never ran. Without this a write could create a .git entry in a
+	// workspace that is not a repository, redirecting every git tool at
+	// another repository.
+	if err := g.IsProtected(dest); err != nil {
+		return "", err
+	}
+	return dest, nil
 }
 
 // readForPlan loads the current content of a file that is about to be
@@ -330,6 +338,10 @@ type writeFilePayload struct {
 	// supplies none is an overwrite without a check, which the approval card
 	// says plainly.
 	ExpectedSet bool `json:"expected_set"`
+	// Overwrite is re-checked at execution time. Without it, a file created by
+	// someone else between the card and the execution would be replaced even
+	// though the caller never asked to overwrite anything.
+	Overwrite bool `json:"overwrite"`
 }
 
 func (s *Server) registerWriteTools() {
@@ -418,6 +430,7 @@ func (s *Server) handleWriteFile(ctx context.Context, req *mcp.CallToolRequest, 
 	payload := writeFilePayload{
 		Path: in.Path, Content: in.Content, Expected: in.ExpectedState,
 		ExpectedSet: in.ExpectedState != nil,
+		Overwrite:   in.Overwrite,
 	}
 	res, err := s.requestApproval(ctx, connID, in.Project, g, approvalRequest{
 		Action:  tool,
@@ -450,6 +463,14 @@ func runWriteFile(ctx context.Context, s *Server, connID, project string, g *gat
 	}
 	if plan.Conflict {
 		return saveConflict("write_file", p.Path, plan), nil
+	}
+	if !plan.Created && !p.Overwrite {
+		return jsonResult(map[string]any{
+			"status": "exists", "tool": "write_file", "path": p.Path,
+			"message": "the file was created by something else after the request was approved, " +
+				"and overwrite was not set, so it was not replaced",
+			"next_step": "Read the file to see what is there now, then decide whether to overwrite it.",
+		}, true), nil
 	}
 	if err := applyWrite(plan); err != nil {
 		return nil, err
@@ -488,6 +509,7 @@ func (s *Server) handleWriteProjectFiles(ctx context.Context, req *mcp.CallToolR
 	// Plan every file first, so a conflict in one is reported before anything
 	// is written.
 	var plans []*writePlan
+	var approved []writeBatchEntry
 	var conflicts []map[string]any
 	for _, f := range in.Files {
 		var expected *fileState
@@ -513,6 +535,10 @@ func (s *Server) handleWriteProjectFiles(ctx context.Context, req *mcp.CallToolR
 			continue
 		}
 		plans = append(plans, plan)
+		// Only the files that made it onto the card go into the payload. A
+		// payload carrying the refused entries too would let the approved
+		// execution write files the owner was never shown.
+		approved = append(approved, f)
 	}
 	if len(plans) == 0 {
 		return jsonResult(map[string]any{
@@ -535,7 +561,7 @@ func (s *Server) handleWriteProjectFiles(ctx context.Context, req *mcp.CallToolR
 		removed += p.Removed
 		diff.WriteString(p.Diff)
 	}
-	payload := writeBatchPayload{Files: in.Files, Overwrite: in.Overwrite, ExpectedStates: in.ExpectedStates}
+	payload := writeBatchPayload{Files: approved, Overwrite: in.Overwrite, ExpectedStates: in.ExpectedStates}
 	res, err := s.requestApproval(ctx, connID, in.Project, g, approvalRequest{
 		Action:  tool,
 		PermKey: store.PermWrite,

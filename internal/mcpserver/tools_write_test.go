@@ -995,3 +995,256 @@ func TestRawJSON(t *testing.T) {
 
 var _ = json.Marshal
 var _ = mcp.CallToolResult{}
+
+// ---------------------------------------------------------------- M3 review
+
+// A subcommand that runs a program must not be reachable through git_exec at
+// all, whatever permission the connection holds. The three vectors are a
+// repository alias, `bisect run` and a configured difftool.
+func TestGitExecRefusesSubcommandsThatRunPrograms(t *testing.T) {
+	for _, args := range [][]string{
+		{"bisect", "run", "cmd", "/c", "calc"},
+		{"bisect", "start"},
+		{"difftool", "--tool=x"},
+		{"mergetool"},
+		{"gui"},
+		{"instaweb"},
+		{"daemon"},
+		{"build"}, // a repository alias
+		{"citool"},
+		{"upload-pack"},
+		{"receive-pack"},
+		{"http-backend"},
+	} {
+		if _, _, err := classifyGit(args); err == nil {
+			t.Errorf("classifyGit(%v) was accepted; it can run a program", args)
+		}
+	}
+}
+
+// The subcommands that reach a remote or discard work need push, not write.
+func TestGitExecClassifiesDestructiveSubcommandsAsPush(t *testing.T) {
+	for _, sub := range []string{"checkout", "reset", "clean", "rebase", "branch",
+		"push", "fetch", "pull", "remote", "tag", "ls-remote", "archive", "svn", "p4",
+		"send-email", "config", "stash", "reflog", "gc"} {
+		_, perm, err := classifyGit([]string{sub})
+		if err != nil {
+			t.Errorf("classifyGit([%q]): %v", sub, err)
+			continue
+		}
+		if perm != store.PermPush {
+			t.Errorf("classifyGit([%q]) = %s, want push", sub, perm)
+		}
+	}
+}
+
+// A batch write must not carry out files that were refused before the card.
+func TestBatchWriteOnlyExecutesWhatTheCardShowed(t *testing.T) {
+	h, _ := newWriteHarness(t)
+	grantPerm(t, h, "conn1", store.PermRead, store.DecisionAllow)
+	grantPerm(t, h, "conn1", store.PermWrite, store.DecisionAsk)
+
+	// README.md exists and overwrite is not set, so the handler refuses it and
+	// leaves it off the card.
+	res := call(t, h.client, "write_project_files", map[string]any{
+		"project": "proj",
+		"files": []map[string]any{
+			{"path": "fresh.txt", "content": "new\n"},
+			{"path": "README.md", "content": "pwned\n"},
+		},
+	})
+	p := payload(t, res)
+	id := fmt.Sprint(p["request_id"])
+
+	listed := payload(t, call(t, h.client, "approval_status", map[string]any{"request_id": id}))
+	_ = listed
+
+	a, err := h.store.GetApproval(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The card must name only the file that was plannable.
+	if len(a.Targets) != 1 || a.Targets[0] != "fresh.txt" {
+		t.Fatalf("the card shows %v, want only fresh.txt", a.Targets)
+	}
+	// And the payload must carry only that file.
+	var payloadFiles struct {
+		Files []writeBatchEntry `json:"files"`
+	}
+	if err := json.Unmarshal([]byte(a.Payload), &payloadFiles); err != nil {
+		t.Fatal(err)
+	}
+	if len(payloadFiles.Files) != 1 || payloadFiles.Files[0].Path != "fresh.txt" {
+		t.Fatalf("the payload carries %+v, want only fresh.txt", payloadFiles.Files)
+	}
+
+	if err := h.store.DecideApproval(context.Background(), id, store.ApprovalAllowOnce, "", a.PolicyRevision); err != nil {
+		t.Fatal(err)
+	}
+	call(t, h.client, "approval_status", map[string]any{"request_id": id})
+
+	if !strings.Contains(mustRead(t, filepath.Join(h.root, "README.md")), "hi") {
+		t.Error("a file that was never on the card was overwritten")
+	}
+	if got := mustRead(t, filepath.Join(h.root, "fresh.txt")); got != "new\n" {
+		t.Errorf("the approved file was not written: %q", got)
+	}
+}
+
+// A write cannot create a .git entry in a workspace that is not a repository.
+func TestWriteFileCannotCreateAGitEntry(t *testing.T) {
+	h, _ := newWriteHarness(t)
+	grantPerm(t, h, "conn1", store.PermRead, store.DecisionAllow)
+	grantPerm(t, h, "conn1", store.PermWrite, store.DecisionAllow)
+	// The harness workspace has a stub .git directory; remove it so the create
+	// path is the one under test.
+	if err := os.RemoveAll(filepath.Join(h.root, ".git")); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, path := range []string{".git", ".git/config", ".git.", ".git "} {
+		res := call(t, h.client, "write_file", map[string]any{
+			"project": "proj", "path": path,
+			"content": "gitdir: C:/Users/someone/other/.git\n", "overwrite": true,
+		})
+		if !res.IsError {
+			t.Errorf("write_file(%q) succeeded; it would redirect every git tool", path)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(h.root, ".git")); err == nil {
+		t.Error("a .git entry was created")
+	}
+}
+
+// read_file has to report the state the write tools compare against, or the
+// conflict check can never be used.
+func TestReadFileReportsTheStateWriteToolsNeed(t *testing.T) {
+	h, _ := newWriteHarness(t)
+	grantPerm(t, h, "conn1", store.PermRead, store.DecisionAllow)
+	grantPerm(t, h, "conn1", store.PermWrite, store.DecisionAllow)
+
+	read := payload(t, call(t, h.client, "read_file", map[string]any{
+		"project": "proj", "path": "README.md",
+	}))
+	state, ok := read["state"].(map[string]any)
+	if !ok {
+		t.Fatalf("read_file returned no state: %v", read)
+	}
+	if state["hash"] == nil || state["hash"] == "" {
+		t.Errorf("the state has no hash: %v", state)
+	}
+
+	// Passing it straight back must succeed.
+	res := call(t, h.client, "write_file", map[string]any{
+		"project": "proj", "path": "README.md", "content": "# changed\n",
+		"expected_state": state, "overwrite": true,
+	})
+	if res.IsError {
+		t.Fatalf("a write with the state from read_file failed: %s", payloadText(res))
+	}
+
+	// A stale state must be refused.
+	stale := map[string]any{"exists": true, "size": 1, "mtime_ns": 0, "hash": "deadbeef"}
+	conflict := call(t, h.client, "write_file", map[string]any{
+		"project": "proj", "path": "README.md", "content": "# mine\n",
+		"expected_state": stale, "overwrite": true,
+	})
+	if !strings.Contains(payloadText(conflict), "save_conflict") {
+		t.Errorf("a stale state was accepted: %s", payloadText(conflict))
+	}
+}
+
+// A restore runs under the delete key, so it must not offer allow_all.
+func TestRestoreDoesNotOfferAllowAll(t *testing.T) {
+	h, _ := newWriteHarness(t)
+	grantPerm(t, h, "conn1", store.PermRead, store.DecisionAllow)
+	grantPerm(t, h, "conn1", store.PermDelete, store.DecisionAllow)
+
+	// Delete a file so there is something to restore.
+	del := call(t, h.client, "delete_file", map[string]any{
+		"project": "proj", "path": "README.md", "reason": "test",
+	})
+	if del.IsError {
+		t.Fatalf("delete failed: %s", payloadText(del))
+	}
+	trashID := fmt.Sprint(payload(t, del)["trash_id"])
+
+	// With delete back at ask, the restore creates a card.
+	grantPerm(t, h, "conn1", store.PermDelete, store.DecisionAsk)
+	res := call(t, h.client, "restore_file", map[string]any{"project": "proj", "trash_id": trashID})
+	id := fmt.Sprint(payload(t, res)["request_id"])
+	if id == "" || id == "<nil>" {
+		t.Fatalf("restore did not create a request: %s", payloadText(res))
+	}
+	a, err := h.store.GetApproval(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, opt := range a.AllowOptions {
+		if opt == store.ApprovalAllowAll {
+			t.Error("a restore offers allow_all, which would make every deletion unconfirmed")
+		}
+	}
+}
+
+// A trash record whose path points outside the trash must not be restorable.
+func TestRestoreRefusesATamperedTrashPath(t *testing.T) {
+	h, _ := newWriteHarness(t)
+	grantPerm(t, h, "conn1", store.PermRead, store.DecisionAllow)
+	grantPerm(t, h, "conn1", store.PermDelete, store.DecisionAllow)
+
+	outside := filepath.Join(t.TempDir(), "secret.key")
+	if err := os.WriteFile(outside, []byte("MASTERKEY\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.store.InsertTrash(context.Background(), store.TrashEntry{
+		ID: "trs_tampered", WorkspaceID: "proj", OrigPath: "stolen.txt",
+		TrashPath: outside, DeletedAt: time.Now().Unix(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	res := call(t, h.client, "restore_file", map[string]any{"project": "proj", "trash_id": "trs_tampered"})
+	if !res.IsError {
+		t.Fatal("a trash entry pointing outside the trash was restored")
+	}
+	if _, err := os.Stat(outside); err != nil {
+		t.Error("the file outside the trash was moved")
+	}
+	if _, err := os.Stat(filepath.Join(h.root, "stolen.txt")); err == nil {
+		t.Error("the file was copied into the workspace")
+	}
+}
+
+// Revoking the grant must stop a request that is already approved but not yet
+// claimed.
+func TestRevokeInvalidatesAnApprovedRequest(t *testing.T) {
+	h, _ := newWriteHarness(t)
+	grantPerm(t, h, "conn1", store.PermRead, store.DecisionAllow)
+	grantPerm(t, h, "conn1", store.PermWrite, store.DecisionAsk)
+
+	res := call(t, h.client, "write_file", map[string]any{
+		"project": "proj", "path": "x.txt", "content": "x\n",
+	})
+	id := fmt.Sprint(payload(t, res)["request_id"])
+	a, err := h.store.GetApproval(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.store.DecideApproval(context.Background(), id, store.ApprovalAllowOnce, "", a.PolicyRevision); err != nil {
+		t.Fatal(err)
+	}
+	// The owner revokes before the model collects it.
+	if err := h.store.MarkStaleForWorkspace(context.Background(), "conn1", "proj"); err != nil {
+		t.Fatal(err)
+	}
+	after, err := h.store.GetApproval(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Status != store.ApprovalStale {
+		t.Errorf("status = %s, want stale", after.Status)
+	}
+	if _, err := os.Stat(filepath.Join(h.root, "x.txt")); err == nil {
+		t.Error("the change ran after the grant was revoked")
+	}
+}

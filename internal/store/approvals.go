@@ -278,24 +278,44 @@ func (s *Store) ExpireApprovals(ctx context.Context) error {
 	return err
 }
 
-// MarkStale invalidates the pending requests of one (connection, workspace,
-// permission key). Granting or revoking a permission has to do this, or a
-// request approved under the old grant would run under the new one.
+// staleStatuses are the states a request can be in while it is still able to
+// run: waiting for the owner, or approved but not yet claimed. A request that
+// was already claimed is being carried out and cannot be taken back, so it is
+// deliberately not included.
+var staleStatuses = []string{ApprovalPending, ApprovalApproved}
+
+// MarkStale invalidates the requests of one (connection, workspace, permission
+// key) that could still run. Granting or revoking a permission has to do this,
+// or a request approved under the old grant would run under the new one.
 func (s *Store) MarkStale(ctx context.Context, connectionID, workspaceID, permKey string) error {
 	_, err := s.db.ExecContext(ctx, `
 		UPDATE approvals SET status = ?, decided_at = ?
-		WHERE connection_id = ? AND workspace_id = ? AND permission_key = ? AND status = ?`,
-		ApprovalStale, now(), connectionID, workspaceID, permKey, ApprovalPending)
+		WHERE connection_id = ? AND workspace_id = ? AND permission_key = ?
+		  AND status IN (?, ?)`,
+		ApprovalStale, now(), connectionID, workspaceID, permKey,
+		staleStatuses[0], staleStatuses[1])
 	return err
 }
 
-// MarkStaleForConnection invalidates every pending request of a connection.
+// MarkStaleForWorkspace invalidates every request of one (connection,
+// workspace). Revoking the whole grant has to stop all of them, whatever
+// permission key each was waiting on.
+func (s *Store) MarkStaleForWorkspace(ctx context.Context, connectionID, workspaceID string) error {
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE approvals SET status = ?, decided_at = ?
+		WHERE connection_id = ? AND workspace_id = ? AND status IN (?, ?)`,
+		ApprovalStale, now(), connectionID, workspaceID,
+		staleStatuses[0], staleStatuses[1])
+	return err
+}
+
+// MarkStaleForConnection invalidates every request of a connection.
 // Revoking the connection has to stop what it was waiting to do.
 func (s *Store) MarkStaleForConnection(ctx context.Context, connectionID string) error {
 	_, err := s.db.ExecContext(ctx, `
 		UPDATE approvals SET status = ?, decided_at = ?
-		WHERE connection_id = ? AND status = ?`,
-		ApprovalStale, now(), connectionID, ApprovalPending)
+		WHERE connection_id = ? AND status IN (?, ?)`,
+		ApprovalStale, now(), connectionID, staleStatuses[0], staleStatuses[1])
 	return err
 }
 

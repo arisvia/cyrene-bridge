@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os/exec"
 	"strings"
+	"time"
 
 	"github.com/arisvia/cyrene-bridge/internal/policy"
 	"github.com/arisvia/cyrene-bridge/internal/store"
@@ -266,27 +267,73 @@ func (s *Server) handleGitLog(ctx context.Context, req *mcp.CallToolRequest, in 
 	return jsonResult(map[string]any{"commits": commits, "count": len(commits)}, false), nil, nil
 }
 
-// pushSubcommands are the git subcommands that reach a remote or rewrite
-// history in a way that cannot be undone from the working tree. They need the
-// push permission, which is never granted by a preset.
-var pushSubcommands = map[string]bool{
-	"push": true, "fetch": true, "pull": true, "clone": true, "remote": true,
-	"reset": true, "rebase": true, "clean": true, "filter-branch": true,
-	"update-ref": true, "symbolic-ref": true, "gc": true, "prune": true,
-	"reflog": true, "stash": true, "submodule": true, "worktree": true,
-	"cherry-pick": true, "revert": true, "merge": true, "am": true, "apply": true,
-	"tag": true, "notes": true, "replace": true, "config": true,
+// gitSubcommands maps the subcommands git_exec may run to the permission each
+// one needs.
+//
+// It is an allowlist rather than a denylist because a denylist could not be
+// complete: git has around a hundred subcommands, several of which run an
+// arbitrary program (bisect run, difftool, mergetool, gui, instaweb, daemon)
+// or expand a repository-defined alias through a shell, and the ones that do
+// are not the ones a name would suggest. Anything absent here is refused.
+//
+//   - read-only inspection needs `read` and cannot change anything.
+//   - a change to the working tree or the index needs `write`.
+//   - anything that reaches a remote, or that discards work in a way that
+//     cannot be undone from the working tree, needs `push` — which is never
+//     granted as allow, so every one of these is confirmed on its own card.
+var gitSubcommands = map[string]string{
+	// Inspection.
+	"status": store.PermRead, "diff": store.PermRead, "log": store.PermRead,
+	"show": store.PermRead, "blame": store.PermRead, "ls-files": store.PermRead,
+	"ls-tree": store.PermRead, "cat-file": store.PermRead, "rev-parse": store.PermRead,
+	"rev-list": store.PermRead, "describe": store.PermRead, "shortlog": store.PermRead,
+	"grep": store.PermRead, "count-objects": store.PermRead, "symbolic-ref": store.PermRead,
+	"for-each-ref": store.PermRead, "name-rev": store.PermRead, "merge-base": store.PermRead,
+	"whatchanged": store.PermRead, "verify-commit": store.PermRead, "verify-tag": store.PermRead,
+	"diff-tree": store.PermRead, "diff-index": store.PermRead, "diff-files": store.PermRead,
+	"check-ignore": store.PermRead, "check-attr": store.PermRead, "ls-remote": store.PermPush,
+
+	// Working tree and index.
+	"add": store.PermWrite, "rm": store.PermWrite, "mv": store.PermWrite,
+	"commit": store.PermWrite, "restore": store.PermWrite, "switch": store.PermWrite,
+	"update-index": store.PermWrite, "read-tree": store.PermWrite,
+	"write-tree": store.PermWrite, "hash-object": store.PermWrite,
+	"mktree": store.PermWrite, "commit-tree": store.PermWrite,
+
+	// History, refs and remotes: not undoable from the working tree.
+	"push": store.PermPush, "fetch": store.PermPush, "pull": store.PermPush,
+	"clone": store.PermPush, "remote": store.PermPush, "reset": store.PermPush,
+	"rebase": store.PermPush, "clean": store.PermPush, "checkout": store.PermPush,
+	"branch": store.PermPush, "tag": store.PermPush, "merge": store.PermPush,
+	"cherry-pick": store.PermPush, "revert": store.PermPush, "am": store.PermPush,
+	"apply": store.PermPush, "stash": store.PermPush, "reflog": store.PermPush,
+	"gc": store.PermPush, "prune": store.PermPush, "repack": store.PermPush,
+	"filter-branch": store.PermPush, "filter-repo": store.PermPush,
+	"update-ref": store.PermPush, "replace": store.PermPush, "notes": store.PermPush,
+	"submodule": store.PermPush, "worktree": store.PermPush, "config": store.PermPush,
+	"bundle": store.PermPush, "archive": store.PermPush, "format-patch": store.PermPush,
+	"send-email": store.PermPush, "svn": store.PermPush, "p4": store.PermPush,
+	"credential": store.PermPush,
 }
 
 // blockedGitArgs are arguments that make git run something else or reach
-// somewhere it should not. git_exec takes an argv list, so a shell is never
-// involved, but these would still let a caller escape the classification
-// above.
+// somewhere it should not, whatever the subcommand. git_exec takes an argv
+// list, so a shell is never involved, but these would still let a caller
+// escape the classification above or run a program git was configured with.
 var blockedGitArgs = map[string]bool{
 	"--upload-pack": true, "--receive-pack": true, "--exec": true,
-	"-c": true, "--config": true, "-C": true,
+	"-c": true, "--config": true, "--config-env": true, "-C": true,
 	"--git-dir": true, "--work-tree": true, "--namespace": true,
 	"--output": true, "-o": true, "--ext-diff": true, "--textconv": true,
+	"--tool": true, "--tool-help": true, "--paginate": true,
+	"--exec-path": true, "--html-path": true, "--man-path": true, "--info-path": true,
+}
+
+// blockedArgPrefixes are the same kinds of argument written with a value
+// attached, which a map lookup on the whole argument would miss.
+var blockedArgPrefixes = []string{
+	"--upload-pack=", "--receive-pack=", "--exec=", "--output=", "--git-dir=",
+	"--work-tree=", "--namespace=", "--config-env=", "--tool=", "--exec-path=",
 }
 
 type gitExecInput struct {
@@ -294,7 +341,8 @@ type gitExecInput struct {
 	Args    []string `json:"args" jsonschema:"the git subcommand and its arguments as a list, for example [\"commit\", \"-m\", \"message\"]; never a shell string"`
 }
 
-// classifyGit reports which permission a subcommand needs.
+// classifyGit reports which permission a subcommand needs, and refuses
+// anything that is not on the list.
 func classifyGit(args []string) (sub string, perm string, err error) {
 	if len(args) == 0 {
 		return "", "", errors.New("args is required and must name a git subcommand")
@@ -303,9 +351,13 @@ func classifyGit(args []string) (sub string, perm string, err error) {
 		if blockedGitArgs[a] {
 			return "", "", fmt.Errorf("%q is not allowed: it would let the command run something else or reach outside the repository", a)
 		}
-		if strings.HasPrefix(a, "--upload-pack=") || strings.HasPrefix(a, "--exec=") ||
-			strings.HasPrefix(a, "--output=") || strings.HasPrefix(a, "--git-dir=") ||
-			strings.HasPrefix(a, "--work-tree=") || strings.HasPrefix(a, "-c") && len(a) > 2 {
+		for _, p := range blockedArgPrefixes {
+			if strings.HasPrefix(a, p) {
+				return "", "", fmt.Errorf("%q is not allowed", a)
+			}
+		}
+		// "-c" with a value attached, e.g. -ccore.fsmonitor=evil.
+		if strings.HasPrefix(a, "-c") && len(a) > 2 && !strings.HasPrefix(a, "--") {
 			return "", "", fmt.Errorf("%q is not allowed", a)
 		}
 	}
@@ -313,10 +365,15 @@ func classifyGit(args []string) (sub string, perm string, err error) {
 	if strings.HasPrefix(sub, "-") {
 		return "", "", fmt.Errorf("the first argument must be a git subcommand, not an option (%q)", sub)
 	}
-	if pushSubcommands[sub] {
-		return sub, store.PermPush, nil
+	perm, ok := gitSubcommands[sub]
+	if !ok {
+		return "", "", fmt.Errorf(
+			"git %q is not available through this tool. Only the subcommands that change files, "+
+				"inspect the repository or talk to a remote are allowed; anything that runs a program "+
+				"(bisect, difftool, mergetool, gui, daemon) or expands a repository alias is not. "+
+				"Use git_status, git_diff and git_log to inspect the repository.", sub)
 	}
-	return sub, store.PermWrite, nil
+	return sub, perm, nil
 }
 
 func (s *Server) handleGitExec(ctx context.Context, req *mcp.CallToolRequest, in gitExecInput) (*mcp.CallToolResult, any, error) {
@@ -382,18 +439,21 @@ type gitExecResult struct {
 	// Truncated says the output was cut at maxGitOutput, so a model does not
 	// read a partial result as a complete one.
 	Truncated bool `json:"truncated,omitempty"`
+	// TimedOut says the command was still running when the budget ran out, so
+	// a zero exit code does not mean it finished.
+	TimedOut bool `json:"timed_out,omitempty"`
 }
+
+// gitExecTimeout bounds one git_exec call. The foreground budget for a tool
+// call is 45 seconds; a command that hangs must not hold the response open
+// until Cloudflare gives up at 125.
+const gitExecTimeout = 30 * time.Second
 
 func execGit(ctx context.Context, dir string, args []string) (gitExecResult, error) {
 	out, err := runGitFull(ctx, dir, args...)
-	res := gitExecResult{Args: args, Stdout: out.Stdout, Stderr: out.Stderr, ExitCode: out.ExitCode}
-	if len(res.Stdout) > maxGitOutput {
-		res.Stdout = res.Stdout[:maxGitOutput]
-		res.Truncated = true
-	}
-	if len(res.Stderr) > maxGitOutput {
-		res.Stderr = res.Stderr[:maxGitOutput]
-		res.Truncated = true
+	res := gitExecResult{
+		Args: args, Stdout: out.Stdout, Stderr: out.Stderr,
+		ExitCode: out.ExitCode, Truncated: out.Truncated, TimedOut: out.TimedOut,
 	}
 	if err != nil && out.ExitCode == 0 {
 		// A failure that is not a non-zero exit: git could not be run at all.
@@ -409,8 +469,15 @@ func runGitExec(ctx context.Context, s *Server, connID, project string, g *gate,
 	}
 	// The classification runs again here: an approved request is permission to
 	// run what was shown on the card, not to run whatever the record now says.
-	if _, _, err := classifyGit(p.Args); err != nil {
+	// The permission it was classified under has to match the one the request
+	// was created with, or a row whose key says write could run a push.
+	_, perm, err := classifyGit(p.Args)
+	if err != nil {
 		return nil, err
+	}
+	if perm != a.PermissionKey {
+		return nil, fmt.Errorf("the stored request was classified as %q but its arguments now need %q",
+			a.PermissionKey, perm)
 	}
 	out, err := execGit(ctx, g.guard.Root(), p.Args)
 	if err != nil {
@@ -419,20 +486,57 @@ func runGitExec(ctx context.Context, s *Server, connID, project string, g *gate,
 	return jsonResult(out, false), nil
 }
 
+// cappedWriter keeps the first limit bytes and counts the rest, so a command
+// that produces gigabytes cannot exhaust memory before the result is
+// truncated. Truncating afterwards would still buffer everything.
+type cappedWriter struct {
+	buf       strings.Builder
+	limit     int
+	dropped   int64
+	truncated bool
+}
+
+func (w *cappedWriter) Write(p []byte) (int, error) {
+	room := w.limit - w.buf.Len()
+	if room <= 0 {
+		w.dropped += int64(len(p))
+		w.truncated = true
+		return len(p), nil
+	}
+	if len(p) > room {
+		w.buf.Write(p[:room])
+		w.dropped += int64(len(p) - room)
+		w.truncated = true
+		return len(p), nil
+	}
+	w.buf.Write(p)
+	return len(p), nil
+}
+
 // runGitFull runs git and returns its exit code and streams rather than
 // treating a non-zero exit as an error. A command that fails is information
 // the model can act on, not a broken tool.
+//
+// It carries its own timeout, because the request context belongs to the tool
+// call and a command that hangs would otherwise hold the response open until
+// Cloudflare gives up.
 func runGitFull(ctx context.Context, dir string, args ...string) (struct {
-	Stdout   string
-	Stderr   string
-	ExitCode int
+	Stdout    string
+	Stderr    string
+	ExitCode  int
+	Truncated bool
+	TimedOut  bool
 }, error) {
-	var stdout, stderr strings.Builder
+	ctx, cancel := context.WithTimeout(ctx, gitExecTimeout)
+	defer cancel()
+
+	stdout := &cappedWriter{limit: maxGitOutput}
+	stderr := &cappedWriter{limit: maxGitOutput}
 	cmd := exec.CommandContext(ctx, "git", hardenedGitArgs(args...)...)
 	cmd.Dir = dir
 	cmd.Env = minimalGitEnv()
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
 	err := cmd.Run()
 	code := 0
 	if err != nil {
@@ -443,10 +547,13 @@ func runGitFull(ctx context.Context, dir string, args ...string) (struct {
 		}
 	}
 	return struct {
-		Stdout   string
-		Stderr   string
-		ExitCode int
-	}{stdout.String(), stderr.String(), code}, err
+		Stdout    string
+		Stderr    string
+		ExitCode  int
+		Truncated bool
+		TimedOut  bool
+	}{stdout.buf.String(), stderr.buf.String(), code, stdout.truncated || stderr.truncated,
+		errors.Is(ctx.Err(), context.DeadlineExceeded)}, err
 }
 
 // runGitExec is the action-table entry for an approved git command.
