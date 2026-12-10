@@ -85,8 +85,12 @@ func toolError(tool string, err error) *mcp.CallToolResult {
 	case errors.Is(err, workspace.ErrProtectedPath):
 		return jsonResult(map[string]any{
 			"status": "protected_path", "tool": tool, "message": msg,
-			"next_step": "This location is not readable through a file tool. " +
-				"Use git_status, git_diff or git_log to inspect the repository.",
+			// Naming tools that this build does not register would send the
+			// model looking for a tool it does not have. workspace_status is
+			// the one that does exist and reports the repository's state.
+			"next_step": "This location is not readable through a file tool: it is the repository's " +
+				"own .git directory or the bridge's state directory. " +
+				"Call workspace_status for the branch and the most recent commit instead.",
 		}, true)
 	case errors.Is(err, workspace.ErrNotFound):
 		return jsonResult(map[string]any{
@@ -118,14 +122,19 @@ func relTo(root, path string) string {
 }
 
 // safeErrorText renders an error for the model without the absolute paths and
-// OS errno strings that a *fs.PathError carries.
+// OS errno strings that a filesystem error carries.
 //
-// The sentinel errors from the guard already describe the situation in
-// workspace-relative terms, so they are passed through. Anything else — the
-// "open C:\Users\me\project\secret.txt: Access is denied" shape — is replaced
-// by a statement of what went wrong, because a failing entry in a batch must
-// not hand out the absolute layout of the machine alongside the other files'
-// contents.
+// Only the error types that embed a path are redacted: *fs.PathError and
+// *os.LinkError both print the absolute path they failed on, so a failing
+// entry in a batch would otherwise hand out the machine's layout alongside the
+// other files' contents.
+//
+// Everything else is passed through. The handlers build their own validation
+// messages ("not a directory: README.md", "start_line 99 is past the end of
+// the file", "pattern is required") with errors.New and fmt.Errorf, and those
+// are exactly what the model needs to correct the call — an earlier version
+// collapsed them all into one string, which turned every actionable message
+// into "the file could not be read".
 func safeErrorText(err error) string {
 	switch {
 	case errors.Is(err, workspace.ErrInvalidPath),
@@ -135,23 +144,37 @@ func safeErrorText(err error) string {
 		return err.Error()
 	case errors.Is(err, errBinaryFile):
 		return "the file is binary; read_image handles images, and other binaries have no text form"
-	case errors.Is(err, os.ErrNotExist):
-		return "the file does not exist"
-	case errors.Is(err, os.ErrPermission):
-		return "the file could not be opened: permission denied"
 	}
 	var tooLarge *tooLargeError
 	if errors.As(err, &tooLarge) {
 		// The size and the limit are useful and carry no path.
 		return tooLarge.Error()
 	}
+	// The two error types that print the path they failed on.
 	var pathErr *fs.PathError
 	if errors.As(err, &pathErr) {
-		return "the file could not be read (" + pathErr.Err.Error() + ")"
+		return describeFSError(pathErr.Err)
 	}
-	// An unexpected error: say what kind it is without its text, which may
-	// name a path.
-	return "the file could not be read"
+	var linkErr *os.LinkError
+	if errors.As(err, &linkErr) {
+		return describeFSError(linkErr.Err)
+	}
+	// Our own message. It was written to be read, so it is passed through
+	// rather than replaced.
+	return err.Error()
+}
+
+// describeFSError renders the inner cause of a filesystem error without the
+// path the wrapper adds.
+func describeFSError(inner error) string {
+	switch {
+	case errors.Is(inner, os.ErrNotExist):
+		return "the file does not exist"
+	case errors.Is(inner, os.ErrPermission):
+		return "the file could not be opened: permission denied"
+	default:
+		return "the file could not be read (" + inner.Error() + ")"
+	}
 }
 
 // ------------------------------------------------------------------- tools
@@ -326,6 +349,11 @@ func (s *Server) handleSearchFiles(ctx context.Context, req *mcp.CallToolRequest
 	res, err := searchFiles(root, scanned, re, in.Glob, in.MaxResults, searchOptions{
 		includeIgnored: in.IncludeIgnored,
 		deadline:       time.Now().Add(searchBudget),
+		// The walk opens files on its own, so it needs the same protection
+		// check read_file gets: .git and the bridge state directory hold
+		// credentials, and include_ignored must not be a way to reach them.
+		guard:  g,
+		wsRoot: g.Root(),
 	})
 	if err != nil {
 		s.audit(ctx, connID, in.Project, tool, patternForAudit(in.Pattern)+" path="+scanned, "error")
@@ -464,9 +492,11 @@ func (s *Server) handleReadImage(ctx context.Context, req *mcp.CallToolRequest, 
 
 	info, err := os.Stat(resolved)
 	if err != nil || !info.Mode().IsRegular() {
+		s.audit(ctx, connID, in.Project, tool, "path="+in.Path, "rejected")
 		return toolError(tool, errors.New("not a regular file")), nil, nil
 	}
 	if info.Size() > maxImageBytes {
+		s.audit(ctx, connID, in.Project, tool, "path="+in.Path, "rejected")
 		return toolError(tool, fmt.Errorf("image is %d bytes; the limit is %d", info.Size(), maxImageBytes)), nil, nil
 	}
 	data, err := os.ReadFile(resolved)
@@ -480,6 +510,7 @@ func (s *Server) handleReadImage(ctx context.Context, req *mcp.CallToolRequest, 
 	}
 	mime := sniffImage(head)
 	if mime == "" {
+		s.audit(ctx, connID, in.Project, tool, "path="+in.Path, "rejected")
 		return toolError(tool, errors.New("not a PNG, JPEG, WebP or GIF image; the format is decided by the file's bytes, not its extension")), nil, nil
 	}
 
@@ -487,6 +518,9 @@ func (s *Server) handleReadImage(ctx context.Context, req *mcp.CallToolRequest, 
 	w, h := imageDimensions(mime, data)
 	meta := imageInfo{Path: rel, MIME: mime, Size: info.Size(), Width: w, Height: h}
 	metaJSON := jsonResult(meta, false)
+	// Every call is audited, including the ones that succeed
+	// (docs/SECURITY.md §5.3). Reading an image is still reading a file.
+	s.audit(ctx, connID, in.Project, tool, fmt.Sprintf("path=%s mime=%s bytes=%d", rel, mime, info.Size()), "executed")
 	// The metadata travels as text and the image as ImageContent, so the model
 	// sees both the picture and the facts about it.
 	return &mcp.CallToolResult{

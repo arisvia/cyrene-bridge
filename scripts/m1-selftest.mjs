@@ -577,16 +577,40 @@ async function main() {
 
     // ------------------------------------- searching an ignored directory
     section('10a2. Searching ignored directories');
+    // A marker unique to this run, so the assertions do not depend on what the
+    // caller's workspace happens to contain: the documented command runs this
+    // against C:/Code/cyrene-bridge, where the bare word "needle" already
+    // appears in the test sources and in .cache/review.
+    const marker = 'selftest-ignored-marker-' + randomBytes(6).toString('hex');
     mkdirSync(join(wsPath, '.cache', 'boot'), { recursive: true });
-    writeFileSync(join(wsPath, '.cache', 'boot', 'logcat.txt'), 'FATAL: needle in the log\n');
+    writeFileSync(join(wsPath, '.cache', 'boot', 'logcat.txt'), `FATAL: ${marker} in the log\n`);
 
-    const pruned = await callTool('search_files', { project: 'selftest', pattern: 'needle' });
+    const pruned = await callTool('search_files', { project: 'selftest', pattern: marker });
     ok('the default search skips .cache', (pruned.p?.hits || []).length === 0, pruned.text.slice(0, 160));
-    const included = await callTool('search_files', { project: 'selftest', pattern: 'needle', include_ignored: true });
+    const included = await callTool('search_files', { project: 'selftest', pattern: marker, include_ignored: true });
     ok('include_ignored finds a file under .cache', (included.p?.hits || []).length === 1, included.text.slice(0, 200));
-    const scoped = await callTool('search_files', { project: 'selftest', pattern: 'needle', path: '.cache' });
+    ok('the include_ignored hit is the file we wrote',
+      String(included.p?.hits?.[0]?.path || '').endsWith('.cache/boot/logcat.txt'), included.text.slice(0, 200));
+    const scoped = await callTool('search_files', { project: 'selftest', pattern: marker, path: '.cache' });
     ok('a search scoped to .cache finds it too', (scoped.p?.hits || []).length === 1, scoped.text.slice(0, 200));
+    // A hit path has to be usable with read_file, which resolves against the
+    // workspace: a path relative to the searched subtree would read a
+    // different file when one of the same name exists at the root.
+    ok('a scoped hit path is workspace-relative',
+      String(scoped.p?.hits?.[0]?.path || '').includes('.cache'), scoped.text.slice(0, 200));
     ok('the search reports what it scanned', typeof included.p?.scanned === 'string', included.text.slice(0, 160));
+
+    // The guard's refusals apply to the walk too: .git and the bridge state
+    // directory must not be searchable even with include_ignored.
+    section('10a3. The walk honours the guard');
+    mkdirSync(join(wsPath, '.git'), { recursive: true });
+    writeFileSync(join(wsPath, '.git', 'config'), `url = https://user:${marker}-TOKEN@github.com/me/r.git\n`);
+    const gitHit = await callTool('search_files', { project: 'selftest', pattern: marker, include_ignored: true });
+    const gitLeak = (gitHit.p?.hits || []).find((h) => String(h.path).includes('.git'));
+    ok('search_files does not return .git credentials', gitLeak === undefined,
+      JSON.stringify(gitLeak || null).slice(0, 200));
+    const gitRead = await callTool('read_file', { project: 'selftest', path: '.git/config' });
+    ok('read_file refuses .git too', /protected_path/.test(gitRead.text), gitRead.text.slice(0, 160));
 
     const sf = await callTool('search_files', { project: 'selftest', pattern: 'package' });
     ok('search_files succeeds', sf.r.json?.result?.isError !== true, sf.text.slice(0, 160));
@@ -675,15 +699,36 @@ async function main() {
     ok('every stored secret is a 64-hex SHA-256 digest', nonHash.length === 0, nonHash.join(','));
     const auditRows = db.prepare('SELECT args_summary FROM audit').all().map((r) => r.args_summary);
     // The summaries carry paths and counts so a call can be traced afterwards,
-    // but never file content (docs/SECURITY.md §5.3). Assert that property
-    // rather than a fixed set of shapes, which every new tool would break.
+    // but never file content (docs/SECURITY.md §5.3).
+    //
+    // The check is against the content this script actually wrote, not against
+    // hard-coded literals from some other fixture: an earlier version matched
+    // /package main|^# /, neither of which appears in the files this run
+    // creates, so a summary carrying a whole file passed it.
+    const contentMarkers = ['package sample', 'log line ', 'needle in the log', 'FATAL:'];
+    const leaksContent = (s) => contentMarkers.some((m) => s.includes(m));
+    // The detector has to be able to fire, or the check above proves nothing.
+    ok('the content-leak detector fires on a known leak',
+      leaksContent('path=README.md content=package sample'), 'detector is inert');
     ok('every audit summary is a short shape, not file content',
       auditRows.length > 0 && auditRows.every((s) => typeof s === 'string' && s.length > 0 && s.length <= 200 &&
-        !s.includes('\n') && !/package main|selftest\n|^# /.test(s)),
-      JSON.stringify(auditRows.slice(0, 5)));
+        !s.includes('\n') && !leaksContent(s)),
+      JSON.stringify(auditRows.filter(leaksContent).slice(0, 5)));
     // The summaries do have to name what was touched, or the log is useless.
-    ok('audit summaries name the path or the count', auditRows.some((s) => /^(path|pattern|files|workspaces)=/.test(s)),
+    ok('audit summaries name the path or the count',
+      auditRows.some((s) => /^(path|pattern|files|workspaces|absent|mime)=|^pattern#/.test(s)),
       JSON.stringify(auditRows.slice(0, 5)));
+    // A search pattern must not be stored verbatim: the model writes patterns
+    // out of what it has read, so the text would land in the log and on the
+    // panel. The two rejection markers are placeholders, not the pattern.
+    const patternRows = auditRows.filter((s) => s.startsWith('pattern='));
+    const verbatim = patternRows.filter((s) => !/^pattern=<(invalid|empty)>/.test(s));
+    ok('no search pattern is stored verbatim', verbatim.length === 0,
+      JSON.stringify(verbatim.slice(0, 3)));
+    // And the digest form must actually be in use for a search that ran.
+    ok('a completed search is audited by digest, not by text',
+      auditRows.some((s) => /^pattern#[0-9a-f]+ len=\d+/.test(s)),
+      JSON.stringify(auditRows.filter((s) => s.startsWith('pattern')).slice(0, 3)));
     db.close();
   }
 

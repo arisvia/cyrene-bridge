@@ -273,6 +273,15 @@ func (g *Guard) checkProtected(real string) error {
 	return nil
 }
 
+// IsProtected reports whether a path inside this workspace must not be read
+// through a tool, and why.
+//
+// The walkers use it to make the same decision Resolve makes: a directory walk
+// that opened files on its own would otherwise hand back the panel password and
+// the .git credentials that read_file refuses. One function decides, so the
+// two cannot drift.
+func (g *Guard) IsProtected(path string) error { return g.checkProtected(path) }
+
 // lower cleans and lower-cases a path for comparison. Windows paths are
 // case-insensitive, so both sides must be folded before the containment test.
 func lower(p string) string {

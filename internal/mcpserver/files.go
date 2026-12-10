@@ -14,6 +14,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/arisvia/cyrene-bridge/internal/workspace"
 )
 
 // Limits. Each one exists because the result travels back through the model's
@@ -26,6 +28,10 @@ const (
 	// unbounded range cannot load a whole log into the context window. The
 	// result reports the end_line it reached, which is where to continue.
 	maxRangeLines = 2000
+	// maxRangeBytes bounds one streamed range by content as well as by line
+	// count. 2000 lines of 50 KiB would be 100 MB, which the whole-file path
+	// refuses at 256 KiB; a range must not be a way around that.
+	maxRangeBytes = 1 << 20 // 1 MiB
 	// maxBatchFiles caps read_project_files.
 	maxBatchFiles = 20
 	// maxImageBytes caps read_image.
@@ -84,6 +90,11 @@ type dirEntry struct {
 	// Children is set for a directory when the caller asked for one level of
 	// depth beyond the listing.
 	Children []dirEntry `json:"children,omitempty"`
+	// NotListed says this directory was not walked, and why: the depth limit,
+	// the shared entry budget, or a read error. Without it an entry with no
+	// children is byte-identical to an empty directory, so the model would read
+	// "not walked" as "nothing here".
+	NotListed string `json:"not_listed,omitempty"`
 }
 
 type dirListing struct {
@@ -148,11 +159,23 @@ func listDir(dir string, rel string, depth int, budget *int) (dirListing, error)
 			}
 		case e.IsDir():
 			item.Kind = "dir"
-			if skippedDirNames[strings.ToLower(name)] {
+			switch {
+			case skippedDirNames[strings.ToLower(name)]:
 				skipped[name] = true
-			} else if depth > 0 && *budget > 0 {
+				item.NotListed = "dependency or build directory"
+			case depth <= 0:
+				// The caller did not ask for this level.
+				item.NotListed = "depth limit"
+			case *budget <= 0:
+				// The shared budget ran out on this entry. Saying so is the
+				// difference between "empty" and "not looked at".
+				item.NotListed = "entry budget exhausted"
+				out.Truncated = true
+			default:
 				child, err := listDir(full, filepath.Join(rel, name), depth-1, budget)
-				if err == nil {
+				if err != nil {
+					item.NotListed = "could not be read"
+				} else {
 					item.Children = child.Entries
 					if child.Truncated {
 						out.Truncated = true
@@ -329,6 +352,11 @@ func readLineRange(path, rel string, info os.FileInfo, startLine, endLine int) (
 	// otherwise look like the end of the file.
 	var scanErr error
 	stoppedAtRange := false
+	// The line cap alone is not a size bound: 2000 lines of 50 KiB is 100 MB,
+	// which the whole-file path would have refused at 256 KiB. A range is
+	// bounded by bytes too, and the result says where it stopped.
+	bytesKept := 0
+	stoppedAtBytes := false
 	for sc.Scan() {
 		lineNo++
 		if lineNo < startLine {
@@ -338,7 +366,13 @@ func readLineRange(path, rel string, info os.FileInfo, startLine, endLine int) (
 			stoppedAtRange = true
 			break
 		}
-		kept = append(kept, strings.TrimSuffix(sc.Text(), "\r"))
+		text := strings.TrimSuffix(sc.Text(), "\r")
+		if bytesKept+len(text) > maxRangeBytes && len(kept) > 0 {
+			stoppedAtBytes = true
+			break
+		}
+		bytesKept += len(text)
+		kept = append(kept, text)
 	}
 	if err := sc.Err(); err != nil {
 		scanErr = err
@@ -350,8 +384,10 @@ func readLineRange(path, rel string, info os.FileInfo, startLine, endLine int) (
 		}
 		if lineNo == 0 {
 			// An empty file: nothing to read, and saying so is more useful than
-			// an error.
-			return fileContent{Path: rel, Size: info.Size(), StartLine: startLine, EndLine: startLine}, nil
+			// an error. The line numbers are left out rather than echoed back
+			// from the request, which would claim a range of a file that has
+			// no lines at all.
+			return fileContent{Path: rel, Size: info.Size(), Lines: 0}, nil
 		}
 		return fileContent{}, fmt.Errorf("start_line %d is past the end of the file (%d lines scanned)", startLine, lineNo)
 	}
@@ -361,12 +397,11 @@ func readLineRange(path, rel string, info os.FileInfo, startLine, endLine int) (
 		Path: rel, Size: info.Size(),
 		StartLine: startLine, EndLine: last,
 		Content: numberLines(kept, startLine),
-		// The loop stopped because the range was full, not because the file
-		// ended, so more follows. That is the signal to page forward from
-		// end_line + 1.
-		HasMore: stoppedAtRange,
+		// The loop stopped before the file did, so more follows. That is the
+		// signal to page forward from end_line + 1.
+		HasMore: stoppedAtRange || stoppedAtBytes,
 		// A line longer than the buffer ended the scan before the range did.
-		Truncated: scanErr != nil,
+		Truncated: scanErr != nil || stoppedAtBytes,
 	}
 	return out, nil
 }
@@ -495,14 +530,26 @@ type searchHit struct {
 }
 
 type searchResult struct {
-	Pattern   string      `json:"pattern"`
-	Hits      []searchHit `json:"hits"`
-	Truncated bool        `json:"truncated,omitempty"`
+	Pattern string      `json:"pattern"`
+	Hits    []searchHit `json:"hits"`
+	// Truncated means matches were dropped, not merely that the limit was
+	// reached: a search that returns exactly the limit with nothing left to
+	// find is complete. A model that stops on Truncated would otherwise miss a
+	// match whenever the count lands on the boundary.
+	Truncated bool `json:"truncated,omitempty"`
 	// FilesScanned and FilesSkipped let the model tell "no match" from "did not
 	// look": a binary-heavy directory that was skipped should not read as an
 	// absence of the pattern.
 	FilesScanned int `json:"files_scanned"`
 	FilesSkipped int `json:"files_skipped,omitempty"`
+	// DirsPruned names the dependency and build directories that were not
+	// walked. Without it, a pruned directory reads as an absence of the
+	// pattern, which is the mistake skipped_dirs exists to prevent in
+	// list_directory.
+	DirsPruned []string `json:"dirs_pruned,omitempty"`
+	// Unreadable names directories the walk could not enter, so a result that
+	// says "no match" does not hide a subtree that was never searched.
+	Unreadable []string `json:"unreadable_dirs,omitempty"`
 	// TimedOut says the walk stopped at the time budget rather than at the end
 	// of the tree, so an empty result means "not finished", not "not there".
 	TimedOut bool `json:"timed_out,omitempty"`
@@ -516,11 +563,21 @@ type searchOptions struct {
 	// is to skip them, because walking node_modules on a real repository turns
 	// a 150 ms search into 14 seconds — but a log directory is exactly where a
 	// question is sometimes aimed, so the caller has to be able to say so.
+	//
+	// It never lifts the guard's own refusals: .git and the bridge state
+	// directory stay unreadable whatever the caller asks for.
 	includeIgnored bool
 	// deadline bounds the walk. Reaching it ends the search with what has been
 	// found so far rather than running into Cloudflare's 125 second read
 	// timeout with nothing to show.
 	deadline time.Time
+	// guard decides which paths must not be opened. A nil guard means no
+	// protection check, which only the unit tests use.
+	guard *workspace.Guard
+	// wsRoot is the workspace root, so hit paths are reported relative to it
+	// rather than to the subtree being searched. A path relative to the subtree
+	// cannot be fed back to read_file, which resolves against the workspace.
+	wsRoot string
 }
 
 // searchBudget is how long one search may walk before it returns what it has.
@@ -540,9 +597,22 @@ func searchFiles(root, rel string, re *regexp.Regexp, glob string, limit int, op
 		return out, errors.New("glob must not contain a path separator or a parent reference")
 	}
 
+	pruned := map[string]bool{}
+	unreadable := map[string]bool{}
+	// hitLimit records that the limit was reached; whether anything was
+	// actually dropped is decided after the walk.
+	hitLimit := false
+
 	err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
-			// An unreadable directory must not abort the whole search.
+			// An unreadable directory must not abort the whole search, but it
+			// must be reported: a result that says "no match" would otherwise
+			// hide a subtree that was never searched.
+			if d != nil && d.IsDir() {
+				unreadable[relToBase(opts.wsRoot, path)] = true
+				return filepath.SkipDir
+			}
+			unreadable[relToBase(opts.wsRoot, path)] = true
 			return nil
 		}
 		if !opts.deadline.IsZero() && time.Now().After(opts.deadline) {
@@ -550,10 +620,20 @@ func searchFiles(root, rel string, re *regexp.Regexp, glob string, limit int, op
 			return filepath.SkipAll
 		}
 		if d.IsDir() {
+			// The guard's refusals apply whatever the caller asked for: .git
+			// and the bridge state directory hold credentials and are never
+			// searched, so include_ignored cannot be used to reach them.
+			if opts.guard != nil && path != root {
+				if perr := opts.guard.IsProtected(path); perr != nil {
+					pruned[relToBase(opts.wsRoot, path)] = true
+					return filepath.SkipDir
+				}
+			}
 			// A skipped directory is only skipped when the caller has not asked
 			// for everything. An explicitly requested subtree is never pruned,
 			// which is what makes searching a log directory possible.
 			if path != root && !opts.includeIgnored && skippedDirNames[strings.ToLower(d.Name())] {
+				pruned[relToBase(opts.wsRoot, path)] = true
 				return filepath.SkipDir
 			}
 			return nil
@@ -562,7 +642,24 @@ func searchFiles(root, rel string, re *regexp.Regexp, glob string, limit int, op
 			// Symlinks and devices are not followed.
 			return nil
 		}
-		relPath, relErr := filepath.Rel(root, path)
+		if opts.guard != nil {
+			// A file inside .git, or the state directory itself, is refused
+			// even when reached directly rather than through a pruned parent.
+			if perr := opts.guard.IsProtected(path); perr != nil {
+				out.FilesSkipped++
+				return nil
+			}
+		}
+
+		// Hit paths are relative to the workspace, not to the subtree being
+		// searched: read_file resolves against the workspace, so a subtree
+		// relative path would silently read a different file when one of the
+		// same name exists at the root.
+		base := opts.wsRoot
+		if base == "" {
+			base = root
+		}
+		relPath, relErr := filepath.Rel(base, path)
 		if relErr != nil {
 			return nil
 		}
@@ -595,26 +692,33 @@ func searchFiles(root, rel string, re *regexp.Regexp, glob string, limit int, op
 			out.FilesSkipped++
 			return nil
 		}
-		out.FilesScanned++
 
 		sc := bufio.NewScanner(f)
 		sc.Buffer(make([]byte, 0, 64<<10), maxLineBytes)
 		lineNo := 0
+		scanned := false
 		for sc.Scan() {
 			lineNo++
+			if !scanned {
+				// Counted once the first line is read, so a file whose scan
+				// fails immediately is not counted as both scanned and skipped.
+				scanned = true
+				out.FilesScanned++
+			}
 			line := sc.Text()
 			if !re.MatchString(line) {
 				continue
 			}
-			out.Hits = append(out.Hits, searchHit{Path: relPath, Line: lineNo, Text: truncateLine(line)})
 			if len(out.Hits) >= limit {
-				out.Truncated = true
+				// There was another match and no room for it.
+				hitLimit = true
 				return filepath.SkipAll
 			}
+			out.Hits = append(out.Hits, searchHit{Path: relPath, Line: lineNo, Text: truncateLine(line)})
 		}
 		if sc.Err() != nil {
 			// A line longer than the buffer stops the scanner; count the file
-			// as scanned and move on rather than failing the search.
+			// as skipped and move on rather than failing the search.
 			out.FilesSkipped++
 		}
 		return nil
@@ -622,7 +726,31 @@ func searchFiles(root, rel string, re *regexp.Regexp, glob string, limit int, op
 	if err != nil {
 		return out, err
 	}
+	// Truncated means something was dropped. Reaching the limit with nothing
+	// beyond it is a complete answer.
+	out.Truncated = hitLimit
+	for name := range pruned {
+		out.DirsPruned = append(out.DirsPruned, name)
+	}
+	sort.Strings(out.DirsPruned)
+	for name := range unreadable {
+		out.Unreadable = append(out.Unreadable, name)
+	}
+	sort.Strings(out.Unreadable)
 	return out, nil
+}
+
+// relToBase reports a path relative to base for display, falling back to the
+// absolute path when the two are unrelated.
+func relToBase(base, path string) string {
+	if base == "" {
+		return filepath.ToSlash(path)
+	}
+	rel, err := filepath.Rel(base, path)
+	if err != nil {
+		return filepath.ToSlash(path)
+	}
+	return filepath.ToSlash(rel)
 }
 
 // isGlobSafe keeps a glob to a single path segment, so it cannot be used to
