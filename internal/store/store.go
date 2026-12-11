@@ -1103,6 +1103,13 @@ type AuditFilter struct {
 	Limit int
 }
 
+// MaxAuditLimit is the most records one query may return. The panel shows 200
+// at a time and an export asks for 5000, so this is a backstop for a caller
+// that asks for more than any current caller does — deliberately above the
+// export's own limit, so each layer's bound is separately observable rather
+// than one masking the other.
+const MaxAuditLimit = 10000
+
 // ListAudit returns the most recent audit records.
 func (s *Store) ListAudit(ctx context.Context, limit int) ([]AuditEntry, error) {
 	return s.ListAuditFiltered(ctx, AuditFilter{Limit: limit})
@@ -1114,9 +1121,15 @@ func (s *Store) ListAudit(ctx context.Context, limit int) ([]AuditEntry, error) 
 // parameters, so a filter value can never reach the SQL as anything but a
 // value.
 func (s *Store) ListAuditFiltered(ctx context.Context, f AuditFilter) ([]AuditEntry, error) {
+	// The ceiling is what keeps one request from pulling the whole log into
+	// memory. An export raises the caller's limit, so it is stated here rather
+	// than only in the panel.
 	limit := f.Limit
-	if limit <= 0 || limit > 500 {
+	if limit <= 0 {
 		limit = 100
+	}
+	if limit > MaxAuditLimit {
+		limit = MaxAuditLimit
 	}
 	var where []string
 	var args []any

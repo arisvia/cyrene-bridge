@@ -32,6 +32,9 @@ type Server struct {
 	// events notifies the panel that something needs the owner. It is nil when
 	// the bridge runs without a panel, which the tests use.
 	events Publisher
+	// notifier tells the owner outside the panel that a decision is waiting.
+	// It is nil when the bridge runs without desktop notifications.
+	notifier Notifier
 	// actions carries out an approved request, keyed by the action name the
 	// approval was created under. Execution lives in one place, after the
 	// decision, so nothing runs before the owner has seen it.
@@ -40,6 +43,10 @@ type Server struct {
 	// tool call that started it, so the registry is what lets command_status
 	// and stop_command find it again.
 	jobs *jobRegistry
+	// loops refuses a model that repeats the same call. It is registered as
+	// receiving middleware rather than inside the handlers, so a tool added
+	// later is covered without anyone remembering to cover it.
+	loops *loopGuard
 }
 
 // New builds the MCP server and registers tools.
@@ -48,6 +55,7 @@ func New(cfg *config.Config, s *store.Store, p *policy.Engine, version string) *
 		cfg: cfg, store: s, policy: p,
 		actions: map[string]actionFunc{},
 		jobs:    newJobRegistry(),
+		loops:   newLoopGuard(),
 	}
 	srv.mcp = mcp.NewServer(
 		&mcp.Implementation{Name: "cyrene-bridge", Title: "Cyrene Bridge", Version: version},
@@ -57,12 +65,16 @@ func New(cfg *config.Config, s *store.Store, p *policy.Engine, version string) *
 		},
 	)
 	srv.registerTools()
+	srv.mcp.AddReceivingMiddleware(srv.loops.middleware(srv))
 	return srv
 }
 
 // SetPublisher attaches the panel's event channel, so an approval request
 // reaches the owner as soon as it is created rather than at the next poll.
 func (s *Server) SetPublisher(p Publisher) { s.events = p }
+
+// SetNotifier attaches the desktop notification path.
+func (s *Server) SetNotifier(n Notifier) { s.notifier = n }
 
 // Handler returns the Streamable HTTP handler for /mcp.
 //
@@ -92,7 +104,8 @@ func (s *Server) Handler() http.Handler {
 // M1 shipped workspace_status alone so the link could be proven end to end.
 // M2 added the read-only workspace tools. M3 adds the write tools, which run
 // only after the owner has decided on the approval the call created. M4 adds
-// command execution, whose jobs outlive the call that started them.
+// command execution, whose jobs outlive the call that started them. M5 adds
+// the handoff note, which is what makes a session switch survivable.
 func (s *Server) registerTools() {
 	mcp.AddTool(s.mcp, &mcp.Tool{
 		Name:        "workspace_status",
@@ -103,6 +116,7 @@ func (s *Server) registerTools() {
 
 	s.registerReadTools()
 	s.registerWriteTools()
+	s.registerHandoffTools()
 	s.registerPatchTools()
 	s.registerDeleteTools()
 	s.registerGitTools()
@@ -113,6 +127,7 @@ func (s *Server) registerTools() {
 	// action that is not in it cannot be carried out, so a stale or forged
 	// approval record names nothing that runs.
 	s.actions["write_file"] = runWriteFile
+	s.actions["write_handoff"] = runWriteHandoff
 	s.actions["write_project_files"] = runWriteProjectFiles
 	s.actions["apply_patch"] = runApplyPatch
 	s.actions["delete_file"] = runDeleteFile

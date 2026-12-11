@@ -1617,3 +1617,91 @@ func TestApprovalQueueIsPerConnection(t *testing.T) {
 		t.Error("conn2 was refused because conn1 filled the queue")
 	}
 }
+
+// ---------------------------------------------------------------- notifier
+
+// recordingNotifier stands in for the desktop, so the tool layer's use of it
+// can be tested without touching the operating system.
+type recordingNotifier struct {
+	mu    sync.Mutex
+	calls int
+}
+
+func (r *recordingNotifier) ApprovalPending() {
+	r.mu.Lock()
+	r.calls++
+	r.mu.Unlock()
+}
+
+func (r *recordingNotifier) count() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.calls
+}
+
+// A pending approval tells the owner outside the panel. Without it, a request
+// created while the browser is in the background waits out its TTL with nobody
+// looking, and the model waits for an answer that was never coming.
+func TestAPendingApprovalNotifiesTheOwner(t *testing.T) {
+	h, _ := newWriteHarness(t)
+	note := &recordingNotifier{}
+	h.srv.SetNotifier(note)
+	grantPerm(t, h, "conn1", store.PermWrite, store.DecisionAsk)
+
+	res := call(t, h.client, "write_file", map[string]any{
+		"project": "proj", "path": "x.txt", "content": "x\n",
+	})
+	if p := payload(t, res); p["status"] != "pending" {
+		t.Fatalf("status = %v, want pending", p["status"])
+	}
+	if note.count() != 1 {
+		t.Errorf("the owner was notified %d times, want 1", note.count())
+	}
+}
+
+// A denied call needs no decision, so it must not notify: a notification for
+// something the owner cannot act on is noise that buries the ones they can.
+func TestADeniedCallDoesNotNotify(t *testing.T) {
+	h, _ := newWriteHarness(t)
+	note := &recordingNotifier{}
+	h.srv.SetNotifier(note)
+	grantPerm(t, h, "conn1", store.PermRead, store.DecisionAllow)
+	// write stays at deny.
+
+	call(t, h.client, "write_file", map[string]any{
+		"project": "proj", "path": "x.txt", "content": "x\n",
+	})
+	if note.count() != 0 {
+		t.Errorf("a denied call notified the owner %d times, want 0", note.count())
+	}
+}
+
+// A call the policy allows outright needs no decision either.
+func TestAnAllowedCallDoesNotNotify(t *testing.T) {
+	h, _ := newWriteHarness(t)
+	note := &recordingNotifier{}
+	h.srv.SetNotifier(note)
+	grantPerm(t, h, "conn1", store.PermWrite, store.DecisionAllow)
+
+	call(t, h.client, "write_file", map[string]any{
+		"project": "proj", "path": "x.txt", "content": "x\n",
+	})
+	if note.count() != 0 {
+		t.Errorf("an allowed call notified the owner %d times, want 0", note.count())
+	}
+}
+
+// The notifier is optional: a bridge running without desktop notifications
+// must still create the request.
+func TestTheNotifierIsOptional(t *testing.T) {
+	h, _ := newWriteHarness(t)
+	// No SetNotifier at all.
+	grantPerm(t, h, "conn1", store.PermWrite, store.DecisionAsk)
+
+	res := call(t, h.client, "write_file", map[string]any{
+		"project": "proj", "path": "x.txt", "content": "x\n",
+	})
+	if p := payload(t, res); p["status"] != "pending" {
+		t.Fatalf("status = %v, want pending: %s", p["status"], payloadText(res))
+	}
+}

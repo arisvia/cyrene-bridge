@@ -520,10 +520,14 @@ func (s *Server) handleReadHandoff(ctx context.Context, req *mcp.CallToolRequest
 				"project": in.Project,
 				"path":    handoffPath,
 				"exists":  false,
+				// The state of a note that does not exist is still a state:
+				// write_handoff takes it as expected_state, so a note that
+				// appears in between is refused rather than overwritten.
+				"state":   fileState{Exists: false},
 				"message": "This project has no handoff note yet.",
-				"next_step": "Ask the user what they want to work on. A handoff note is written at " +
-					".agents/handoff.md with the goal, what is done, what comes next, blockers, " +
-					"how to verify and the files involved, so another session can pick the work up.",
+				"next_step": "Ask the user what they want to work on. A handoff note is written with " +
+					"write_handoff, and needs the headings ## Goal, ## Done, ## Next, ## Blockers, " +
+					"## Verify and ## Files, so another session can pick the work up.",
 			}, false), nil, nil
 		}
 		s.audit(ctx, connID, in.Project, tool, "path="+handoffPath, "error")
@@ -542,6 +546,11 @@ func (s *Server) handleReadHandoff(ctx context.Context, req *mcp.CallToolRequest
 		"exists":  true,
 		"lines":   content.Lines,
 		"content": content.Content,
+		// write_handoff's expected_state, so the note can be replaced only if
+		// nobody else changed it in between. Without it a write that passes
+		// expected_state has nothing to pass.
+		"state":      content.State,
+		"write_with": "write_handoff",
 	}, false), nil, nil
 }
 

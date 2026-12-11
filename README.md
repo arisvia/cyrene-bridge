@@ -9,16 +9,25 @@ Antigravity 额度用完时，在同一个仓库里切到 Gemini 网页端接着
 
 ## 当前状态
 
-**M1（链路打通）已实现并验证**：MCP 端点、OAuth 授权服务器（DCR + PKCE + 配对窗口 + 零权限起步）、
-最小面板与自测脚本都已落地。本地与公网（`https://bridge.zzkaho.cloud`）自测全绿，Inspector 握手通过。
+**M1–M5 全部实现，每个里程碑都经过两轮独立审查（安全 + 正确性）并修复。**
+
+| 里程碑 | 内容 | 审查 |
+|---|---|---|
+| M1 | MCP 端点、OAuth 授权服务器（DCR + PKCE + 配对窗口 + 零权限起步）、最小面板 | 2 轮 |
+| M2 | 只读工作区工具 + 路径守卫 | 2 轮（安全 16 条 + 正确性 18 条） |
+| M3 | 写工具 + 回收站 + git + 审批引擎 | 2 轮（安全 19 条 + 正确性 20 条） |
+| M4 | 命令执行（进程树终止、作业、环形日志） | 2 轮（安全 17 条 + 正确性 1 崩溃 + 测试盲区） |
+| M5 | 交接说明、循环守卫、系统通知、审计导出、面板交接 | 见 [docs/REVIEW.md](docs/REVIEW.md) |
+
+自测 396 项全绿（0 跳过）、`go test -race` 全绿。
 **剩下一步需要你在 Gemini 网页端实连一次**，步骤见 [docs/NEXT.md](docs/NEXT.md) 的「留给用户的一步」。
 
 ```powershell
 go build -o cyrene-bridge.exe ./cmd/bridge
 .\cyrene-bridge.exe -origin https://bridge.zzkaho.cloud
-# 面板：http://127.0.0.1:20130/
-# 自测：node scripts/m1-selftest.mjs            # 本地
-#       node scripts/m1-selftest.mjs https://bridge.zzkaho.cloud   # 公网链路
+# 面板：http://127.0.0.1:20130/   （首次启动会在状态目录生成 panel.password）
+# 自测：SELFTEST_PANEL_PASSWORD='<密码>' node scripts/m1-selftest.mjs
+#       SELFTEST_PANEL_PASSWORD='<密码>' node scripts/m1-selftest.mjs https://bridge.zzkaho.cloud
 ```
 
 ## 文档

@@ -34,6 +34,16 @@ type Publisher interface {
 	Publish(eventType string, payload any)
 }
 
+// Notifier tells the owner, outside the panel, that a decision is waiting.
+// Declaring it here keeps mcpserver from importing the notify package's
+// desktop dependency, the same way Publisher keeps it from the panel.
+//
+// It takes no arguments: the text is built by the implementation, so nothing
+// from a request — a command, a path, a diff — can reach a lock screen.
+type Notifier interface {
+	ApprovalPending()
+}
+
 // pendingApproval is what a tool gets back when the call needs the owner.
 type pendingApproval struct {
 	RequestID string   `json:"request_id"`
@@ -189,6 +199,13 @@ func (s *Server) requestApproval(ctx context.Context, connID, project string, g 
 			"id": a.ID, "action": a.Action, "connection_id": connID, "workspace_id": project,
 			"risk": a.Risk, "impact": a.Impact, "targets": a.Targets,
 		})
+	}
+	// The panel's SSE only reaches a tab that is open. A request created while
+	// the browser is in the background would otherwise wait out its TTL with
+	// nobody looking, and the model would be left waiting for an answer that
+	// was never going to come.
+	if s.notifier != nil {
+		s.notifier.ApprovalPending()
 	}
 	s.auditRisk(ctx, connID, project, req.Action, req.PermKey, req.Risk,
 		fmt.Sprintf("targets=%d", len(req.Targets)), "pending", a.ID)

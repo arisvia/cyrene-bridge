@@ -8,16 +8,16 @@ C:\Code\cyrene-bridge\
 ├── internal/
 │   ├── config/                   flag + 环境变量
 │   ├── store/                    SQLite 迁移与查询
-│   ├── mcpserver/                go-sdk server、工具注册、instructions
-│   ├── tools/                    各工具处理器（workspace / files / edit / git / command / approvals）
-│   ├── policy/                   策略引擎、审批队列、审批选项
-│   ├── workspace/                工作区登记、路径守卫、任务
-│   ├── runner/                   命令执行、进程树、超时、后台作业、环形日志
+│   ├── mcpserver/                go-sdk server、工具注册、instructions、工具处理器、
+│   │                             审批引擎、作业注册表、LoopGuard
+│   ├── policy/                   策略引擎（allow / ask / deny）
+│   ├── workspace/                路径守卫
+│   ├── proc/                     进程树终止（Windows Job Object / POSIX 进程组）
+│   ├── cmdrisk/                  命令风险分级与前缀匹配
 │   ├── oauth/                    授权服务器（DCR / authorize / token / revoke）、令牌校验
-│   ├── panel/                    面板 API、会话鉴权、SSE 广播
-│   ├── notify/                   系统通知
+│   ├── panel/                    面板 API、会话鉴权、SSE 广播、审计导出、交接
+│   ├── notify/                   系统通知（限速合并）
 │   └── util/                     通用（随机数、哈希、JSON 响应）
-├── webui/                        SolidJS + Vite + Tailwind v4（embed.FS 内嵌 dist）
 ├── docs/
 ├── scripts/                      自测脚本（握手、OAuth 流程、工具调用）
 ├── go.mod
@@ -37,6 +37,7 @@ C:\Code\cyrene-bridge\
 | `-dcr-token` | `CYRENE_BRIDGE_DCR_TOKEN` | 空 | 可选。设置后 `/oauth/register` 要求 RFC 7591 `initial_access_token` 匹配。Gemini 是否支持带令牌的 DCR 未核实，开启前先实测（见 PROTOCOL.md §4.1） |
 | `-pairing-window` | `CYRENE_BRIDGE_PAIRING_WINDOW` | `600` | 面板打开"允许新连接配对"后的有效秒数。窗口默认关闭 |
 | `-dashboard` | `CYRENE_BRIDGE_DASHBOARD` | 空 | 开发用面板目录；空则用内嵌 |
+| `-no-notify` | `CYRENE_BRIDGE_NO_NOTIFY` | `false` | 不弹桌面通知。面板的审批卡照常出现，只是不再提示去看 |
 | `-v`, `-version` | — | `false` | 打印版本 |
 
 `-origin` 必填（除非仅本机调试）：OAuth 的 `issuer`、`resource`、redirect 白名单、Host 白名单都以它为准，且必须与 Gemini 实际访问的地址完全一致（cloudflared 转发不改路径，只改 Host）。
@@ -164,7 +165,7 @@ CREATE TABLE IF NOT EXISTS approvals (
     cwd          TEXT,
     allow_options_json TEXT NOT NULL DEFAULT '[]',
     policy_revision INTEGER NOT NULL,
-    status       TEXT NOT NULL DEFAULT 'pending',  -- pending/approved/denied/expired/stale/cancelled
+    status       TEXT NOT NULL DEFAULT 'pending',  -- pending/approved/denied/expired/stale/executing/failed
     decision     TEXT,
     result_json  TEXT,
     created_at   INTEGER NOT NULL,
@@ -181,7 +182,8 @@ CREATE TABLE IF NOT EXISTS jobs (
     command       TEXT NOT NULL,
     argv_json     TEXT,
     cwd           TEXT NOT NULL,
-    status        TEXT NOT NULL,          -- running/exited/failed/interrupted
+    status        TEXT NOT NULL,          -- running/exited/stopped/timed_out/lost/failed
+    risk          TEXT,                   -- 启动时的风险分级；旧库由 addMissingColumns 补列
     exit_code     INTEGER,
     log_path      TEXT NOT NULL,
     started_at    INTEGER NOT NULL,
@@ -198,7 +200,7 @@ CREATE TABLE IF NOT EXISTS audit (
     permission_key TEXT,
     risk          TEXT,
     args_summary  TEXT NOT NULL,
-    outcome       TEXT NOT NULL,          -- executed / denied / pending / error
+    outcome       TEXT NOT NULL,          -- executed / denied / pending / error / loop_detected
     approval_id   TEXT,
     duration_ms   INTEGER,
     exit_code     INTEGER
@@ -223,6 +225,34 @@ CREATE TABLE IF NOT EXISTS trash (
 
 **记录**：时间、连接、工作区、工具名、权限键、风险等级、参数摘要（路径、命令、字节数、行数）、结果、审批 ID、耗时、退出码。
 
-**不记录**：文件内容、命令输出全文、用户 prompt、对话历史。参数摘要里的路径与命令是必要的（否则无法事后追查），但文件内容与输出不进库。
+**不记录**：文件内容、命令输出全文、用户 prompt、对话历史、交接说明正文。参数摘要里的路径与命令是必要的（否则无法事后追查），但文件内容与输出不进库。
 
 日志保留 30 天，面板可按连接 / 工作区 / 工具筛选。
+
+### 导出
+
+`GET /api/audit/export` 按与面板相同的筛选条件导出 CSV（`time, connection_id, workspace_id, tool,
+permission_key, risk, args_summary, outcome, approval_id, duration_ms, exit_code`）。
+
+- **单次上限 5000 行**，达到上限时响应头 `X-Cyrene-Bridge-Truncated: true`。store 层的硬上限是
+  10000（`store.MaxAuditLimit`），故意高于导出上限，这样两层各自的上限都单独可测。
+- **公式注入**：以 `=`、`+`、`-`、`@` 开头的单元格会被电子表格当成公式执行，而审计里的工作区名、
+  路径、摘要都是模型或主人写的。判断看**第一个非空白字符**（Excel 会先 trim），前缀加单引号而不是
+  制表符——制表符本身是空白，会被先 trim 的读取器剥掉。
+- 导出需要面板会话，且不缓存（`Cache-Control: no-store`）。
+
+## 5. 交接
+
+交接说明在 `<工作区>/.agents/handoff.md`，路径固定：模型不能选别处写，下一个会话才知道去哪读。
+
+`write_handoff` 归 `write` 权限键，审批卡只提供"允许这一次"与"拒绝"——交接说明整体被替换，
+"以后都允许"会让主人看不到下一个会话被告知了什么。说明必须含 `## Goal / Done / Next / Blockers /
+Verify / Files` 六个小节（代码块里的标题不算），缺一节则拒绝并列出缺哪节；`## Updated` 由工具写入，
+时间戳是真的，来源标签被截断到一行并剥掉标记字符。
+
+面板侧：
+
+- `GET /api/handoff/prompt?workspace_id=…` 生成继续提示词。应用名来自客户端注册，截断到一行——
+  提示词是主人粘贴到新会话的指令，名字里的换行不能追加指令。
+- `POST /api/handoff/rules` 把交接约定**追加**到 `<工作区>/AGENTS.md`（绝不覆盖已有内容；
+  文件已含标记则不重复添加）。路径经路径守卫解析，指向工作区外的 `AGENTS.md` 链接会被拒绝。

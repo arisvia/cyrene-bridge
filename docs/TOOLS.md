@@ -44,9 +44,26 @@ go-sdk 的 `ToolAnnotations` 里 `ReadOnlyHint` 是 `bool`，`DestructiveHint` �
 | `read_file` | `project`, `path`, `start_line`, `end_line` | 带行号的文本；二进制拒绝；单次上限 256 KiB。CRLF 归一化，行号与编辑器一致 |
 | `read_project_files` | `project`, `paths[]`（≤ 20） | 批量读；每个文件独立成败，不因一个失败而丢掉其余 |
 | `read_image` | `project`, `path` | `[json_metadata, ImageContent]`；**按文件字节的魔数**判定 PNG/JPEG/WebP/GIF，不信任扩展名；单次 ≤ 5 MiB；附像素尺寸 |
-| `read_handoff` | `project` | `.agents/handoff.md` 内容；不存在时返回 `exists: false` 与创建说明（不是错误） |
+| `read_handoff` | `project` | `.agents/handoff.md` 内容与 `state`（供 `write_handoff` 的 `expected_state` 用）；不存在时返回 `exists: false` 与创建说明（不是错误） |
 
 `workspace_status` 与 `read_handoff` 是交接入口，server instructions 里要求模型在"继续"时先调它们。
+
+### 3.1b 交接写入（`write`）✅ M5 已实现
+
+| 工具 | 参数 | 返回 |
+|---|---|---|
+| `write_handoff` | `project`, `content`, `source`（短标签）, `expected_state?`, `overwrite?` | 写入结果 + unified diff |
+
+与 `write_file` 的差别都来自"这个文件由没看过对话的另一个会话读"：
+
+- **路径固定**在 `.agents/handoff.md`，模型不能选别处写；`.agents` 不存在时由工具创建。
+- **小节固定**：`## Goal / Done / Next / Blockers / Verify / Files` 缺一即拒，并列出缺哪节、附模板。
+  标题只在行首、且不在围栏代码块里才算——否则一段示例就能满足校验。
+- **`## Updated` 由工具写**：时间戳是真的，来源标签截断到一行并剥掉 `#`、反引号等标记字符
+  （标签落在一份被当作指令读的文件里，不能自己造标题）。
+- **审批卡只有"允许这一次"与"拒绝"**：交接说明整体被替换，"以后都允许"会让主人看不到下一个会话
+  被告知了什么。
+- 已有说明且未设 `overwrite` 时拒绝——上一个会话写的内容不能被默认覆盖。
 
 **实现位置**：`internal/mcpserver/tools_read.go`（处理器）、`internal/mcpserver/files.go`（读取与搜索）、
 `internal/workspace/guard.go`（路径守卫）。每个工具都经 `resolveWorkspace` 先过策略引擎再碰路径。
@@ -107,13 +124,25 @@ go-sdk 的 `ToolAnnotations` 里 `ReadOnlyHint` 是 `bool`，`DestructiveHint` �
 
 | 工具 | 参数 | 返回 |
 |---|---|---|
-| `run_command` | `project`, `command`（字符串）, `cwd`（相对，缺省根）, `timeout_seconds`（默认 60，上限 1800）, `background`（默认 false） | 前台：`exit_code`、`stdout_tail`、`stderr_tail`、`elapsed_seconds`；超时或 `background=true`：`job_id` |
+| `run_command` | `project`, `command`（字符串）, `cwd`（相对，缺省根）, `timeout_seconds`（默认 30，上限 40，只影响前台窗口）, `background`（默认 false） | 前台：`exit_code`、`stdout_tail`、`stderr_tail`、`elapsed_seconds`；超时或 `background=true`：`job_id` |
 | `run_task` | `project`, `task`（工作区登记的预设任务名） | 同上，命令来自登记的 argv，无自由输入 |
 | `command_status` | `job_id`, `tail_bytes`（默认 8000） | 运行状态、退出码、最新输出尾部 |
 | `stop_command` | `job_id` | 终止进程树并保留最后日志 |
 
 - `job_id` 与状态只对创建它的连接可见。
+- 作业最长存活 30 分钟；撤销授权或连接会终止其运行中的作业。
 - 详细的安全设计见 [SECURITY.md](SECURITY.md) §5。
+
+### 3.5b 循环守卫（M5）
+
+同一连接连续第三次发出**完全相同**的调用（工具名 + 参数，参数按 JSON 规范化后比较，键序无关）
+会被拒绝，**处理器不执行**——不会产生第三张审批卡、第三个文件或第三个进程。
+
+- 重复必须落在 2 分钟窗口内才算循环：主人一下午三次要求同一件事是工作，不是循环。
+- `approval_status` 与 `command_status` 豁免：它们本来就是被要求用相同参数反复调用的，轮询由
+  被轮询对象自己封顶（审批 5 分钟、作业 30 分钟）。
+- 计数按连接隔离；守卫只存参数摘要，不存参数原文。
+- 拒绝结果是错误结果，并写审计 `outcome = loop_detected`。
 
 ### 3.6 审批查询
 

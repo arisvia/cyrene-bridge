@@ -82,6 +82,15 @@ func (p *Server) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/workspaces", p.requireSession(p.handleAddWorkspace))
 	mux.HandleFunc("POST /api/connections/revoke", p.requireSession(p.handleRevokeConnection))
 	mux.HandleFunc("GET /api/audit", p.requireSession(p.handleAudit))
+	// The same log as CSV, so the owner can keep a record outside the bridge.
+	// It reads only, and carries the same session requirement as the log.
+	mux.HandleFunc("GET /api/audit/export", p.requireSession(p.handleAuditExport))
+	// The handoff: the prompt to paste into a new session, and the rule that
+	// tells the other assistant to read and write the note. The second one
+	// writes a file in a workspace, so it carries the same session and CSRF
+	// requirements as a policy change.
+	mux.HandleFunc("GET /api/handoff/prompt", p.requireSession(p.handleHandoffPrompt))
+	mux.HandleFunc("POST /api/handoff/rules", p.requireSession(p.handleInstallHandoffRules))
 	// Approvals. The panel is where the owner confirms a change, so these
 	// carry the same session and CSRF requirements as a policy change.
 	mux.HandleFunc("GET /api/approvals", p.requireSession(p.handleApprovals))

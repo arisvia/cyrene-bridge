@@ -138,20 +138,53 @@ func (e *Engine) Check(connID, wsID, permKey string) Decision {
 
 ### 5.2 执行
 
-- 用 `exec.CommandContext` + 参数数组，或对简单命令用 shell 执行但已过风险分级；优先 argv（`run_task` 与 `git_exec` 一律 argv）。
+- `run_command` 走 shell（已过风险分级）；`run_task` 与 `git_exec` 一律 argv，无自由输入。
+- **不用 `exec.CommandContext`**：作业要活过发起它的那次工具调用，用调用 ctx 会让命令在模型拿到
+  答案的瞬间被标失败。`supervise` 用 `context.Background()`。
 - **进程树终止**：
-  - Windows：创建 Job Object，`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`，终止时 `TerminateJobObject`。这样 `go test` 拉起的子进程不会残留。
+  - Windows：创建 Job Object 并以 `CREATE_SUSPENDED` 启动，`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`，
+    终止时 `TerminateJobObject`。bridge 自己已在作业里（`already in a job: true`），所以依赖
+    Win8+ 的嵌套作业；resume 需要 `PROCESS_SUSPEND_RESUME`，否则 `0xc0000022` 且进程永远挂起。
   - Linux/macOS：`Setpgid: true`，终止时 `kill(-pgid)`。
+  - **已知局限**：POSIX 上一个自行 `setsid` 的子进程会脱离进程组，`kill -9` 桥接器后仍可能存活。
+    Windows 的 job object 没有这个缺口。本机是 Windows，此项无法实测，未修。
 - 工作目录必须在工作区内（经路径守卫）。
-- 环境变量：继承最小集合 + `CYRENE_BRIDGE_REPLY_ID`（供本机脚本回执，可选）+ `CYRENE_BRIDGE_STATE_DIR`。不透传桥接器自身的密钥。
-- 超时：前台默认 60 秒，上限 1800 秒；超时转后台作业而非直接杀（除非 `stop_command`）。
-- 输出：环形缓冲保留最后 N 字节（默认 64 KiB），返回时按 `tail_bytes` 截断。
-- 并发：每连接最多 3 个运行中作业，全局最多 10 个。
-- 取消：前台命令未返回时，MCP 取消通知按请求 ID 终止该命令；已转后台的用 `stop_command`。
+- 环境变量：继承最小集合 + `NoDefaultCurrentDirectoryInExePath=1`。**不透传**桥接器状态目录
+  （那里有面板密码、HMAC 会话密钥、令牌哈希、其他连接的输出），命令没有正当理由知道它在哪。
+  `HOME`/`USERPROFILE` 保留——构建工具需要。这条线画在"用户文件"与"桥接器密钥"之间。
+  `NoDefaultCurrentDirectoryInExePath` 是因为 `cmd /d /c` 先从当前目录解析命令名：工作区里的
+  `go.bat` 会顶替真 `go`，而卡片上显示的仍是 `go test ./...`、风险等级 safe。实测三种放置方式均有效。
+- `cmd /d /c` **不加 `/s`**：`/s` 让 cmd.exe 剥掉 Go 给参数加的引号，带空格路径被截成 `C:\Program`。
+- 命令长度上限 8100 字节：cmd.exe 的上限是 8191 字符，超出则报"命令行太长"，模型会被告知命令
+  失败而其实是太长。
+- 超时：前台默认 30 秒、上限 40 秒，只影响**前台窗口**；超时转后台作业而非直接杀
+  （除非 `stop_command`）。`timeout_seconds: 0` 语义有歧义，换成显式 `background` 开关。
+- 作业最长存活 30 分钟；撤销授权或连接会终止其运行中作业（撤销后连接自己都停不掉，面板是唯一出口）。
+- 输出：命令**直写文件句柄**而非 writer——给 `os/exec` 非文件 writer 会建管道，`Wait` 阻塞到所有
+  后代关闭管道，作业会永久占槽位、Windows job handle 永不释放、kill-on-close 从不触发。
+  运行期不压缩，硬上限 8 MiB，结束后 `Finalize()` 原子压缩成环形。
+- 并发：每连接最多 3 个运行中作业，全局最多 10 个。槽位以**计数**预留，作业构建完整后才发布进
+  注册表——否则窗口内到达的停止（面板撤销、停机）会解引用 nil 进程树，而全仓没有 `recover`。
+- 取消：MCP 取消通知不终止命令；`waitForeground` 有意让命令继续跑，转后台后用 `stop_command` 结束。
 
 ### 5.3 审计
 
-每次工具调用（含被拒绝与被审批的）写一条审计记录：时间、连接 ID、工作区、工具名、参数摘要（路径、命令、字节数；**不记录文件内容与命令输出全文**）、风险等级、策略结果、审批 ID、耗时、退出码。
+每次工具调用（含被拒绝与被审批的）写一条审计记录：时间、连接 ID、工作区、工具名、参数摘要（路径、命令、字节数；**不记录文件内容、命令输出全文与交接说明正文**）、风险等级、策略结果、审批 ID、耗时、退出码。
+
+搜索 pattern 不存原文：模型会拿读到的内容当 pattern，搜配置文件里的 token 会把 token 落进审计库
+和面板。摘要记的是 pattern 的摘要与长度。
+
+### 5.4 循环守卫
+
+同一连接连续第三次发出完全相同的调用（工具名 + 规范化后的参数）被拒绝，处理器不执行。详见
+[TOOLS.md](TOOLS.md) §3.5b。守卫只存参数摘要——`write_file` 的参数是一整个文件，存原文既占内存
+又等于把文件内容留在内存里。
+
+### 5.5 系统通知
+
+审批等待时弹一条桌面通知，内容**不含任何请求细节**——通知会出现在锁屏、屏幕共享和旁人眼前，所以
+只说"有调用等待决定"和去哪决定；细节在面板里，在密码后面。通知按 20 秒合并限速，被抑制的条数在
+下一条里报出；计数在源头钳制到 99。失败或超时的通知服务只记日志，不影响审批（`-no-notify` 关闭）。
 
 ## 6. 面板安全
 

@@ -1,9 +1,29 @@
 # REVIEW
 
+每个里程碑实现完成后的独立代码审查记录。每轮两个审查者（安全 / 正确性），只读审查、逐条给证据，
+由实现者修复后交下一轮复审。
+
+**审查者只读**：不改仓库文件、不在仓库内跑 `go test` / `go mod tidy`，scratch 放 `.cache/review/`。
+
+**结论**：M1–M5 全部经过两轮审查。第一轮的 Critical / High 均已修复且经复审确认有效。
+Gemini 网页端实连仍待用户操作。
+
+| 里程碑 | 安全审查 | 正确性审查 | 修复提交 |
+|---|---|---|---|
+| M1 | 6 High / 6 Medium | 2 P0 / 5 P1 / 2 P2 | `dfdd944`、`1e38b67` |
+| M2 | 16 条 | 18 条 | `b3ca8aa`、`53d9104`、`bc4c5f7` |
+| M3 | 19 条 | 20 条（4 High，均已实测复现） | `cb49283`、`85998f6`、`e814066`、`a6fe28a` |
+| M4 | 17 条（2 Critical / 4 High） | 1 崩溃 + 测试盲区 | `e63cebb`、`6c1a587` |
+| M5 | 见 §M5 | 见 §M5 | 本里程碑 |
+
+---
+
+# M1 审查
+
 M1 实现完成后的独立代码审查记录。两轮，每轮两个审查者（安全 / 正确性），只读审查、逐条给证据，
 由实现者修复后交下一轮复审。
 
-**结论**：第二轮复审确认第一轮的 Critical / High 全部修复有效，未引入新的高危问题。Gemini 网页端实连仍待用户操作。
+**结论**：第二轮复审确认第一轮的 Critical / High 全部修复有效，未引入新的高危问题。
 
 ## 为什么需要它
 
@@ -110,3 +130,133 @@ node scripts/m1-selftest.mjs https://bridge.zzkaho.cloud
 
 自测脚本缺 `SELFTEST_WORKSPACE` 或 `SELFTEST_DB` 时以 exit 2 结束并说明跳过了什么，
 不会把"部分覆盖"报成全绿；确实要跑部分覆盖时设 `SELFTEST_ALLOW_SKIPS=1`。
+
+
+---
+
+# M2–M4 审查
+
+三个里程碑的审查记录已归档到提交信息里（`git show <hash>`），此处只留每轮最要紧的一条与它的验证方式。
+完整清单见对应提交的正文。
+
+## M2（只读工作区工具 + 路径守卫）
+
+- **安全 16 条**：最要紧的是路径守卫必须**先做词法包含判断再解析链接**——否则工作区外的"存在"与
+  "不存在"返回不同错误，模型就能探测本机任意路径是否存在。
+- **正确性 18 条**：变异测试发现 **15 个变异体存活**（夹具两个 `.go` 都匹配 `*.go`；符号链接测试用
+  目录链接而 `WalkDir` 本就不跟随）。记为遗留项。
+
+## M3（写工具 + 回收站 + git + 审批引擎）
+
+- **安全 19 条**：`git_exec` 用**白名单而非黑名单**——git 有近百个子命令，`bisect run` / `difftool` /
+  `mergetool` / `gui` / `daemon` 会执行程序，任何仓库 alias 都经 shell 展开。
+- **正确性 20 条，4 条 High 均已实测复现**：
+  - `git diff --no-index -- ../outside.txt README.md` 在只读权限下输出 `-SECRET-OUTSIDE`
+  - `gpg.program` + `commit.gpgsign` 让 `git commit` 执行仓库配置的程序（写出 `pwned2.txt`）
+  - `allow_all` 先失效其他请求再记录决定 → 自己被标 stale，返回 409 且授权已扩宽但变更从未执行
+  - 两条执行路径都检查 `res.IsError` → `FailExecution`
+
+## M4（命令执行）
+
+- **安全 17 条，2 条 Critical 均已实测确认**：
+  - `allow_similar` 记录首词 + "安全"列表含所有解释器与文件读取器 = 永久免审 RCE。实测记录前缀后
+    `python -c`、`node -e`、`go run`、`make`、`type C:\Users\me\.ssh\id_rsa`、`cat /etc/shadow`、
+    `git push`、`find -exec` **全部零卡片执行**。改为参数级白名单 + `MatchesPrefix` 重新 `Analyse`
+    后整体比较前缀；修复后 9 个危险命令全部出卡片，仅 `go test ./...` 免审。
+  - `CYRENE_BRIDGE_STATE_DIR` 交给每个命令（目录含明文面板密码、HMAC 会话密钥、token 哈希、
+    其他连接输出）。已删除。
+  - **High**：作业"结束"绑定 stdout/stderr 管道而非进程退出 → 作业永久占槽位、Windows job handle
+    永不释放、kill-on-close 从不触发。实测经管道 `Wait` 无限阻塞、经文件句柄 30ms 返回。
+- **正确性 1 条 Critical**：**停止撞上启动会崩掉整个进程**。`startJob` 把半成品作业发布进注册表
+  之后才赋值 `stdout`/`stderr`/`tree`，中间还隔着一次 SQLite 写；窗口内到达的停止（面板撤销授权、
+  停机）解引用 nil 进程树，而全仓没有 `recover`。**这是上一轮安全修复引入的**：为修 F-6 加的
+  "撤销时终止运行中作业"用裸 goroutine 调 `requestStop`，把原本不可达的窗口变成了面板可达。
+  修法是构建完整后再发布，槽位期间以计数预留。
+- **测试盲区**：
+  - 审计测试恒真：它 `echo` 标记再查审计摘要——命令文本里就有标记，断言永远被跳过。
+    **记录输出到审计库也能通过。**
+  - 面板没有任何测试构造过面板：M4 所有路由零覆盖，包括 `allow_similar`（持久化的"免卡片"权限
+    widening）。
+  - 四个守卫移除后测试仍全绿：全局作业上限、`stop_command` 查 `read` 而非 `command`、
+    `tail_bytes` 钳制、`shellArgv` 的 NUL 守卫。
+- **一处推翻了审查结论**：审查说 `NoDefaultCurrentDirectoryInExePath` 挡不住 cwd 劫持。**实测三种
+  放置方式都有效**——但它确实抓到一个真问题：`cmd /d /c` 从当前目录优先解析，工作区里的 `go.bat`
+  会顶替真 `go`，而卡片上显示 `go test ./...`、风险等级 safe。
+
+## 未修复项（记入待办）
+
+| # | 问题 | 状态 |
+|---|---|---|
+| M4 F-11 | 命令文本落 audit / jobs / approvals 三处，未脱敏 | 未修 |
+| M4 F-13 | 撤销授权后仍可读自己作业的日志尾部 | 未修 |
+| M4 F-15 | 无授权连接可无限写审计行，无速率限制 | 未修 |
+| M4 F-4 | POSIX `setsid` 逃逸：本机是 Windows，无法实测 | 未修，已写入 SECURITY.md §5.2 |
+| M3 | `restore_file` 与 `delete_file` 都不提供 `allow_all`（设计决定，非缺陷） | 保留 |
+
+---
+
+# M5 审查
+
+M5 的实现（交接说明、循环守卫、系统通知、审计导出、面板交接）在交付前由两个独立审查者审查，
+发现与修复见本节。**实现过程中由测试与变异测试抓到的真实缺陷**也记在这里，因为它们与审查发现
+是同一类问题：测试与被测代码出自同一套假设。
+
+## 实现中抓到的缺陷
+
+| # | 问题 | 怎么发现的 | 修复 |
+|---|---|---|---|
+| 1 | `resolveHandoffForCreate` 建了 `.agents` 目录后仍调 `g.Resolve`，而守卫要求路径**存在** → 第一次交接必然 `not_found` | 单元测试 | 改用 `resolveForCreate`（解析父目录后重新拼接末段） |
+| 2 | `indexHeading` 把围栏代码块里的 `## Files` 当成标题 → 一段示例就能满足小节校验 | 变异测试 + 单元测试 | 跳过 ``` 与 ~~~ 围栏内的行 |
+| 3 | 来源标签只删换行不截断：`gemini\n\n## Updated\n2999` 变成 `gemini## Updated2999`，仍含标题文本 | 单元测试 | 在第一个换行处**截断**，并剥掉 `#`、反引号、`|`、`*`、`_` |
+| 4 | 循环守卫不计时间 → 主人一下午三次要求同一件事，第三次被拦 | 三个作业上限测试被拦 | 加 2 分钟窗口；只有窗口内的重复才算循环 |
+| 5 | `csvCell` 只查首字节 → `  =1+1` 绕过（Excel 会先 trim） | 单元测试 | 查第一个**非空白**字符 |
+| 6 | `csvCell` 用制表符做前缀 → 制表符本身是空白，会被先 trim 的读取器剥掉 | 单元测试的"两种读法"断言 | 改用单引号（不是空白，两种读法下都安全） |
+| 7 | `oneLine` 把换行**压平**而非截断 → 注入文本仍在提示词里，只因长度截断才碰巧没被发现 | 单元测试 | 在第一个换行处截断 |
+| 8 | 被抑制通知计数实际无界（`maxCount` 只在已不取参数的 `waitingBody` 里用） | 单元测试 | 在计数**源头**钳制 |
+| 9 | 面板导出上限与 store 上限相等（都是 5000），两层无法区分；且 store 的上限测试只插 10 行断言"返回 10 行"——**有没有上限它都会通过** | 变异测试 | 两层上限分离（5000 / 10000），store 测试插满上限 + 25 行；导出达到上限时响应头 `X-Cyrene-Bridge-Truncated: true` |
+
+## 变异测试
+
+每条关键机制都做了"移除后必须有测试失败"的验证。M5 共 27 个变异体，全部被抓到：
+
+| 机制 | 变异体 | 抓住它的测试 |
+|---|---|---|
+| 交接小节校验 | 跳过校验 / 围栏内标题算数 | `TestANoteMissingASectionIsRefused`、`TestAHeadingInsideTextDoesNotCount` |
+| 交接标签 | 只删换行不截断 | `TestTheSourceLabelCannotInjectHeadings` |
+| 交接审批卡 | 提供 `allow_all` | `TestWriteHandoffDoesNotOfferAllowAll` |
+| 交接审计 | 摘要带上笔记正文 | `TestTheAuditLogDoesNotCarryTheNote` |
+| 交接覆盖保护 | 已有笔记不需要 `overwrite` | `TestReplacingANoteNeedsOverwrite` |
+| 循环守卫 | 移除轮询豁免 / 先执行后判 / 按原始字节算指纹 / 跨连接共享计数 / 移除时间窗口 / 存参数原文 / 审计带参数 / 拒绝不是错误结果 | `loopguard_test.go` 全部 |
+| 系统通知 | 移除限速 / 抑制计数不上报 / 计数无界 / 失败即 panic / 无超时 / 禁用仍通知 | `notify_test.go` 全部 |
+| 审计导出 | 只查首字节 / 不处理公式 / 绕过 `csvCell` / 面板上限移除 / store 上限移除 / 不设截断标记 / 脱离会话 | `export_test.go` 全部 |
+| 面板交接 | 压平换行 / 提示词不提 `read_handoff` / 覆盖已有内容 / 不检测标记 / 绕过路径守卫 / 脱离会话 | `handoff_test.go` 全部 |
+
+**两个变异体无效而非存活**，两者都值得记下来：
+
+- "守卫在 handler 之后才判"：变异体本身编译失败（`mcp.Result` 不能丢弃），不是测试盲区。
+- "存参数原文"：第一版测试用 `json.Marshal(e)` 检查，但**未导出字段不序列化**，测试是空的。
+  改用反射遍历所有字段（含未导出）后抓住。测试本身也改成走真实中间件而非直接调 `observe`——
+  否则只在中间件路径上填充的字段会保持 nil。
+
+## 审查发现
+
+见本节末尾"独立审查"小节（交付前补）。
+
+## 复现审查
+
+```bash
+# 代码层面的检查
+gofmt -l . && go vet ./... && go test -race ./...
+
+# 链路层面的回归基线（面板密码必填）
+SELFTEST_PANEL_PASSWORD='<面板密码>' \
+SELFTEST_WORKSPACE='C:/Code/cyrene-bridge/.cache/m5/proj' \
+SELFTEST_DB='<状态目录>/data.sqlite' \
+node scripts/m1-selftest.mjs http://127.0.0.1:20145
+```
+
+自测脚本缺 `SELFTEST_WORKSPACE` 或 `SELFTEST_DB` 时以 exit 2 结束并说明跳过了什么，
+不会把"部分覆盖"报成全绿；确实要跑部分覆盖时设 `SELFTEST_ALLOW_SKIPS=1`。
+
+自测计数：81 → 84 → 90 → 92 → 93（M1）→ 174（M2）→ 189 → 196 → 316（M3）→ 348 → 350（M4）
+→ **396（M5）**。

@@ -90,7 +90,10 @@ func TestListAuditFilteredTreatsValuesAsValues(t *testing.T) {
 func TestListAuditFilteredLimitIsBounded(t *testing.T) {
 	s := newAuditStore(t)
 	ctx := context.Background()
-	for i := range 10 {
+	// More rows than the ceiling, so the clamp is observable. With fewer rows
+	// than the limit asked for, a query returns all of them whether or not the
+	// limit was clamped, and the test would pass with no bound at all.
+	for i := range MaxAuditLimit + 25 {
 		if err := s.Audit(ctx, AuditEntry{
 			Tool: "read_file", Outcome: "executed", ArgsSummary: "x",
 		}); err != nil {
@@ -102,8 +105,8 @@ func TestListAuditFilteredLimitIsBounded(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(got) != 10 {
-		t.Errorf("got %d rows, want the 10 that exist", len(got))
+	if len(got) != MaxAuditLimit {
+		t.Errorf("got %d rows, want the ceiling of %d", len(got), MaxAuditLimit)
 	}
 	small, err := s.ListAuditFiltered(ctx, AuditFilter{Limit: 3})
 	if err != nil {

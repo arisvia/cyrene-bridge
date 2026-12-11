@@ -493,9 +493,12 @@ func TestTheJobLimitIsEnforced(t *testing.T) {
 	grantCommand(t, h, "conn1", store.DecisionAllow)
 
 	var ids []string
+	// Each job runs a different command. Three identical background builds
+	// started back to back is exactly what the loop guard refuses, so the
+	// fixture has to look like the distinct jobs the limit is about.
 	for i := range maxJobsPerConnection {
 		res := call(t, h.client, "run_command", map[string]any{
-			"project": "proj", "command": sleepCommand(30), "background": true,
+			"project": "proj", "command": sleepCommand(30 + i), "background": true,
 		})
 		p := payload(t, res)
 		if p["job_id"] == nil {
@@ -505,7 +508,7 @@ func TestTheJobLimitIsEnforced(t *testing.T) {
 	}
 
 	over := call(t, h.client, "run_command", map[string]any{
-		"project": "proj", "command": sleepCommand(30), "background": true,
+		"project": "proj", "command": sleepCommand(40), "background": true,
 	})
 	if !over.IsError {
 		t.Fatal("a command was started past the per-connection limit")
@@ -1071,9 +1074,11 @@ func TestCloseEndsEveryRunningJob(t *testing.T) {
 	grantCommand(t, h, "conn1", store.DecisionAllow)
 
 	var ids []string
-	for range maxJobsPerConnection {
+	// Distinct commands: three identical ones in a row would be refused by the
+	// loop guard before the limit under test ever came into play.
+	for i := range maxJobsPerConnection {
 		res := call(t, h.client, "run_command", map[string]any{
-			"project": "proj", "command": sleepCommand(30), "background": true,
+			"project": "proj", "command": sleepCommand(30 + i), "background": true,
 		})
 		ids = append(ids, fmt.Sprint(payload(t, res)["job_id"]))
 	}
@@ -1740,9 +1745,11 @@ func TestTheGlobalJobLimitHoldsAcrossConnections(t *testing.T) {
 	started, refused := 0, 0
 	for _, c := range conns {
 		client := h.as(t, c)
-		for range maxJobsPerConnection {
+		for i := range maxJobsPerConnection {
+			// Distinct commands per connection and per job: identical repeats
+			// are the loop guard's business, not the ceiling's.
 			res := call(t, client, "run_command", map[string]any{
-				"project": "proj", "command": sleepCommand(30), "background": true,
+				"project": "proj", "command": sleepCommand(30 + i), "background": true,
 			})
 			p := payload(t, res)
 			if p["status"] == "too_many_running" {

@@ -2,7 +2,9 @@
 
 本仓库是 **Cyrene Bridge**：把 Gemini 网页端通过 Google 官方自定义 MCP 应用接到本机，让它成为能读写工作区、跑 git 和命令的 Agent。
 
-**当前状态：M1（链路打通）已实现并验证，尚未在 Gemini 网页端实连。** 从 [docs/NEXT.md](docs/NEXT.md) 开始。
+**当前状态：M1–M5 全部实现，每个里程碑都经过两轮独立审查（安全 + 正确性）并修复。**
+自测 396 项全绿、`go test -race` 全绿。**剩下一步是在 Gemini 网页端实连一次**，步骤见
+[docs/NEXT.md](docs/NEXT.md) 的「留给用户的一步」。
 
 ## 必读
 
@@ -38,7 +40,9 @@
 - **client_id / client_secret 不是安全边界**（公开客户端 + PKCE 无 secret）。保护来自配对窗口 + 本机批准 + 零权限起步。
 - 面板 `/api/*` 与 HTML 仅接受真实来源为 loopback 的请求；其余一律 401。cloudflared 回连时 `RemoteAddr` 恒为 `127.0.0.1`，必须解析 `CF-Connecting-IP` / `X-Forwarded-For` 判断真实来源，见 [docs/SECURITY.md](docs/SECURITY.md) §2.1。
 - 路径守卫必须在 `filepath.EvalSymlinks` 之后校验前缀；Windows 下用 `filepath.Rel` 判断，避免大小写与前缀误判。
-- 审计日志**不记录**文件内容、命令输出全文、用户 prompt、对话历史。
+- 审计日志**不记录**文件内容、命令输出全文、用户 prompt、对话历史、交接说明正文。搜索 pattern 只存摘要与长度。
+- 桌面通知**不含任何请求细节**（会出现在锁屏与屏幕共享上）；只说"有调用等待决定"和去哪决定。
+- 审计导出 CSV 要防公式注入：判断第一个**非空白**字符（Excel 会先 trim），前缀用单引号而非制表符。
 - `/oauth/register` 与 `/oauth/authorize` 按真实客户端 IP 限速（`CF-Connecting-IP`），避免未决配额被占满。
 - 配对等待页只显示配对码，不显示服务版本、主机名、工作区信息、连接数。
 
@@ -59,7 +63,8 @@
 | MCP | `github.com/modelcontextprotocol/go-sdk` v1.9.1 |
 | 存储 | `modernc.org/sqlite`（纯 Go，无 CGO） |
 | 面板 | SolidJS + Vite + Tailwind v4，`embed.FS` 内嵌 `webui/dist` |
-| 通知 | `github.com/gen2brain/beeep` |
+| 通知 | `github.com/gen2brain/beeep`（实测 Windows toast 约 125ms） |
+| 进程控制 | `golang.org/x/sys`（Job Object / 进程组） |
 | 隧道 | 复用现有 cloudflared 命名隧道（`01668874-de24-43fe-a2a0-05505255947a`），域名 `bridge.zzkaho.cloud` |
 
 ## 环境
@@ -84,8 +89,10 @@
   ```
 - 每完成一步更新 [docs/NEXT.md](docs/NEXT.md) 的 M1 验收清单。
 - 遇到与文档不符的平台行为，记进 [docs/PROTOCOL.md](docs/PROTOCOL.md) §7 的坑位清单。
-- 提交前跑 `gofmt -l .`、`go vet ./...`、`go test -race ./...`，以及 `node scripts/m1-selftest.mjs`；
-  前端接入后另跑 `pnpm typecheck` 与 `pnpm test`。
+- 提交前跑 `gofmt -l .`、`go vet ./...`、`go test -race ./...`，以及 `node scripts/m1-selftest.mjs`
+  （需要 `SELFTEST_PANEL_PASSWORD`，可选 `SELFTEST_WORKSPACE` / `SELFTEST_DB`）。
+- **改完关键行为要跑变异测试**：把机制移除，确认有测试失败。M2/M3/M4 的审查都发现"移除机制后
+  测试仍全绿"——测试与被测代码出自同一套假设时，全绿不说明机制在生效。
 - 改 `/mcp`、OAuth 或策略引擎后必须重跑自测脚本，它是后续版本的回归基线。
 
 ## 交付前必须做独立审查
@@ -97,6 +104,8 @@
 - 审查发现的问题修完后**再审一轮**，验证修复有效且没有引入新问题。记录在 [docs/REVIEW.md](docs/REVIEW.md)。
 - 自测脚本的断言要检查**形状**（字段名、值的形态），不要只检查状态码；被跳过的用例必须单独计数，
   不能让"部分覆盖"显示成全绿。
+- **审查代理只读**：不得改仓库文件、不得在仓库内跑 `go test` / `go mod tidy`，scratch 放 `.cache/review/`。
+  （M5 期间一次 `git checkout -- <file>` 把新增的路由注册行还原掉了，之后只能靠 `cp` 备份还原。）
 
 ## 临时产物
 

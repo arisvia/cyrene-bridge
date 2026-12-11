@@ -26,7 +26,11 @@ type Config struct {
 	DCRToken      string
 	PairingWindow time.Duration
 	Dashboard     string
-	ShowVersion   bool
+	// NoNotify turns off the desktop notification that tells the owner an
+	// approval is waiting. The panel still shows the card, so this only
+	// removes the prompt to go and look.
+	NoNotify    bool
+	ShowVersion bool
 
 	// Derived by Validate.
 	Addr       string // listen address, "host:port"
@@ -60,6 +64,8 @@ func Parse(args []string) (*Config, error) {
 		"seconds the pairing window stays open once opened from the panel")
 	fs.StringVar(&c.Dashboard, "dashboard", envStr("CYRENE_BRIDGE_DASHBOARD", ""),
 		"serve the panel from this directory instead of the embedded copy (development)")
+	fs.BoolVar(&c.NoNotify, "no-notify", envBool("CYRENE_BRIDGE_NO_NOTIFY", false),
+		"do not show a desktop notification when an approval is waiting")
 	fs.BoolVar(&c.ShowVersion, "v", false, "print version and exit")
 	fs.BoolVar(&c.ShowVersion, "version", false, "print version and exit")
 
@@ -159,6 +165,15 @@ func defaultDataDir() string {
 func envStr(key, def string) string {
 	if v, ok := os.LookupEnv(key); ok && v != "" {
 		return v
+	}
+	return def
+}
+
+func envBool(key string, def bool) bool {
+	if v, ok := os.LookupEnv(key); ok && v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			return b
+		}
 	}
 	return def
 }

@@ -33,6 +33,9 @@ type panelHarness struct {
 	// token and csrf are the session a signed-in panel holds.
 	token string
 	csrf  string
+	// wsPath is the registered workspace's directory, for tests that read or
+	// write its files directly.
+	wsPath string
 }
 
 // newPanelHarness builds a panel with one workspace and one connection.
@@ -78,7 +81,7 @@ func newPanelHarness(t *testing.T) *panelHarness {
 	}
 	srv.cfg.Port = n
 
-	h := &panelHarness{srv: srv, store: st, http: ts}
+	h := &panelHarness{srv: srv, store: st, http: ts, wsPath: wsPath}
 	h.signIn(t)
 	return h
 }
@@ -176,6 +179,121 @@ func (h *panelHarness) raw(t *testing.T, method, path string) *http.Response {
 	}
 	t.Cleanup(func() { _ = resp.Body.Close() })
 	return resp
+}
+
+// getResponse is a GET with the panel's session, with the body already read.
+// The export is a download rather than JSON, so the caller needs the bytes
+// and the headers rather than a decoded object.
+func (h *panelHarness) getResponse(t *testing.T, path string) (int, http.Header, string) {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodGet, h.http.URL+path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h.token != "" {
+		req.AddCookie(&http.Cookie{Name: sessionCookie, Value: h.token})
+	}
+	resp, err := h.http.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp.StatusCode, resp.Header, string(body)
+}
+
+// getWithoutSession is a GET with no cookies at all.
+func (h *panelHarness) getWithoutSession(t *testing.T, path string) int {
+	t.Helper()
+	resp := h.raw(t, http.MethodGet, path)
+	return resp.StatusCode
+}
+
+// getProxied is a GET carrying a proxy header, so the request looks like it
+// came through the tunnel rather than from this machine.
+func (h *panelHarness) getProxied(t *testing.T, path string) int {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodGet, h.http.URL+path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h.token != "" {
+		req.AddCookie(&http.Cookie{Name: sessionCookie, Value: h.token})
+	}
+	req.Header.Set("CF-Connecting-IP", "203.0.113.7")
+	resp, err := h.http.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	return resp.StatusCode
+}
+
+// doWith makes a POST with the headers the caller chooses, so a negative case
+// can drop the session, the CSRF token or the Origin one at a time.
+func (h *panelHarness) doWith(t *testing.T, path string, body any, mutate func(*http.Request)) (*http.Response, map[string]any) {
+	t.Helper()
+	raw, err := json.Marshal(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := http.NewRequest(http.MethodPost, h.http.URL+path, bytes.NewReader(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.AddCookie(&http.Cookie{Name: sessionCookie, Value: h.token})
+	req.Header.Set(csrfHeader, h.csrf)
+	req.Header.Set("Origin", h.http.URL)
+	mutate(req)
+
+	resp, err := h.http.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var out map[string]any
+	read, _ := io.ReadAll(resp.Body)
+	if len(read) > 0 {
+		_ = json.Unmarshal(read, &out)
+	}
+	return resp, out
+}
+
+// doNoSession drops the session cookie.
+func (h *panelHarness) doNoSession(t *testing.T, _, path string, body any) (*http.Response, map[string]any) {
+	t.Helper()
+	return h.doWith(t, path, body, func(r *http.Request) {
+		r.Header.Del("Cookie")
+	})
+}
+
+// doNoCSRF drops the CSRF header.
+func (h *panelHarness) doNoCSRF(t *testing.T, _, path string, body any) (*http.Response, map[string]any) {
+	t.Helper()
+	return h.doWith(t, path, body, func(r *http.Request) {
+		r.Header.Del(csrfHeader)
+	})
+}
+
+// doOtherOrigin sends a cross-site Origin.
+func (h *panelHarness) doOtherOrigin(t *testing.T, _, path string, body any) (*http.Response, map[string]any) {
+	t.Helper()
+	return h.doWith(t, path, body, func(r *http.Request) {
+		r.Header.Set("Origin", "http://evil.example")
+	})
+}
+
+// doProxied adds a proxy header, so the request looks like it came through
+// the tunnel.
+func (h *panelHarness) doProxied(t *testing.T, _, path string, body any) (*http.Response, map[string]any) {
+	t.Helper()
+	return h.doWith(t, path, body, func(r *http.Request) {
+		r.Header.Set("CF-Connecting-IP", "203.0.113.7")
+	})
 }
 
 // grant gives a connection a permission, the way the panel's grid does.

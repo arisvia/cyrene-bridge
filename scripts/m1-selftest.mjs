@@ -419,7 +419,8 @@ async function main() {
     'read_project_files', 'read_image', 'read_handoff',
     'write_file', 'write_project_files', 'apply_patch',
     'delete_file', 'list_trash', 'restore_file',
-    'git_status', 'git_diff', 'git_log', 'git_exec', 'approval_status'];
+    'git_status', 'git_diff', 'git_log', 'git_exec', 'approval_status',
+    'write_handoff'];
   const listed = tools.map((t) => t.name);
   for (const name of expectedTools) {
     ok(`${name} is listed`, listed.includes(name), listed.join(','));
@@ -427,7 +428,7 @@ async function main() {
   // Every tool must carry the full annotation set: the platform treats a
   // missing annotation as most dangerous (docs/TOOLS.md §1).
   const mutating = new Set(['write_file', 'write_project_files', 'apply_patch',
-    'delete_file', 'restore_file', 'git_exec', 'approval_status',
+    'delete_file', 'restore_file', 'git_exec', 'approval_status', 'write_handoff',
     'run_command', 'run_task', 'stop_command']);
   // A command can delete things and reach the network, so both command tools
   // are destructive and open-world; stop_command ends a process tree, which is
@@ -473,6 +474,7 @@ async function main() {
     ['read_project_files', { project: 'selftest', paths: ['README.md'] }],
     ['read_image', { project: 'selftest', path: 'x.png' }],
     ['read_handoff', { project: 'selftest' }],
+    ['write_handoff', { project: 'selftest', content: '## Goal\nx\n' }],
   ];
   for (const [name, args] of ungranted) {
     const r = await mcp(access, 'tools/call', { name, arguments: args });
@@ -503,7 +505,7 @@ async function main() {
     // otherwise they would prove "not found" instead of the guard that is
     // meant to be under test. Make them true rather than assuming a caller
     // supplied a suitable directory.
-    const { mkdirSync, writeFileSync, existsSync, statSync, readFileSync } = await import('node:fs');
+    const { mkdirSync, writeFileSync, existsSync, statSync, readFileSync, rmSync } = await import('node:fs');
     const { join } = await import('node:path');
     mkdirSync(join(wsPath, '.git'), { recursive: true });
     if (!existsSync(join(wsPath, '.git', 'config'))) {
@@ -754,6 +756,126 @@ async function main() {
       connection_id: connId, workspace_id: 'selftest', permission: 'push', decision: 'allow',
     }));
     ok('push cannot be granted as allow', pushGrant.json?.decision === 'ask', pushGrant.text.slice(0, 160));
+
+    // ------------------------------------------------ M5: handoff + guard
+    section('10e. Handoff note');
+    const handoffAbs = join(wsPath, '.agents', 'handoff.md');
+    if (existsSync(handoffAbs)) rmSync(handoffAbs);
+
+    const incomplete = await callTool('write_handoff', {
+      project: 'selftest', content: '## Goal\nonly a goal\n',
+    });
+    ok('a note missing sections is refused', incomplete.r.json?.result?.isError === true, incomplete.text.slice(0, 160));
+    ok('the refusal lists what is missing',
+      Array.isArray(incomplete.p?.missing_sections) && incomplete.p.missing_sections.includes('Next'),
+      incomplete.text.slice(0, 200));
+    ok('the refusal carries a template', typeof incomplete.p?.template === 'string');
+    ok('an incomplete note wrote nothing', !existsSync(handoffAbs));
+
+    const fullNote = ['## Goal', 'ship M5', '', '## Done', '- the tools', '', '## Next', '- the review',
+      '', '## Blockers', 'none', '', '## Verify', 'go test ./...', '', '## Files',
+      '- internal/mcpserver/tools_handoff.go', ''].join('\n');
+    const written = await callTool('write_handoff', {
+      project: 'selftest', content: fullNote, source: 'selftest',
+    });
+    ok('a complete note is written', written.r.json?.result?.isError !== true, written.text.slice(0, 200));
+    ok('the note is on disk', existsSync(handoffAbs));
+    const noteBody = readFileSync(handoffAbs, 'utf8');
+    ok('the tool wrote the Updated line itself',
+      /^## Updated\n\d{4}-\d{2}-\d{2}T/m.test(noteBody), noteBody.slice(-160));
+    ok('the Updated line names the source', noteBody.includes('by selftest'), noteBody.slice(-160));
+    ok('every required heading is present',
+      ['Goal', 'Done', 'Next', 'Blockers', 'Verify', 'Files'].every((h) => noteBody.includes('## ' + h)));
+
+    const readBack = await callTool('read_handoff', { project: 'selftest' });
+    ok('read_handoff returns the note', readBack.p?.exists === true, readBack.text.slice(0, 160));
+    ok('read_handoff reports the state write_handoff needs',
+      typeof readBack.p?.state === 'object' && readBack.p.state !== null && readBack.p.state.exists === true,
+      readBack.text.slice(0, 200));
+
+    // Replacing a note needs overwrite, so the previous session's note is not
+    // lost by accident.
+    const noOverwrite = await callTool('write_handoff', { project: 'selftest', content: fullNote });
+    ok('replacing a note without overwrite is refused', noOverwrite.p?.status === 'exists',
+      noOverwrite.text.slice(0, 160));
+
+    // -------------------------------------------------- M5: the loop guard
+    section('10f. Loop guard');
+    const loopArgs = { project: 'selftest', path: 'README.md' };
+    let loopRefused = null;
+    for (let i = 0; i < 5; i++) {
+      const r = await callTool('read_file', loopArgs);
+      if (r.p?.status === 'loop_detected') { loopRefused = r; break; }
+    }
+    ok('a repeated identical call is refused', loopRefused !== null,
+      'five identical reads were all carried out');
+    if (loopRefused) {
+      ok('the refusal says how many times', typeof loopRefused.p?.repeats === 'number',
+        loopRefused.text.slice(0, 160));
+      ok('the refusal is an error result', loopRefused.r.json?.result?.isError === true);
+      ok('the refusal says how to collect a pending answer',
+        /approval_status/.test(String(loopRefused.p?.next_step || '')), loopRefused.text.slice(0, 240));
+    }
+    // Polling is not a loop: approval_status is exempt by design.
+    const polled = await callTool('approval_status', { request_id: 'apr_does_not_exist' });
+    ok('approval_status polling is not treated as a loop', polled.p?.status !== 'loop_detected',
+      polled.text.slice(0, 160));
+
+    // ------------------------------------------------- M5: the audit export
+    section('10g. Audit export');
+    const exported = await panelReq('/api/audit/export');
+    ok('the export returns CSV', exported.status === 200, `got ${exported.status}`);
+    ok('the export declares its type', /^text\/csv/.test(exported.headers.get('content-type') || ''),
+      exported.headers.get('content-type'));
+    ok('the export is a download',
+      (exported.headers.get('content-disposition') || '').includes('attachment'),
+      exported.headers.get('content-disposition'));
+    ok('the export is not cached', exported.headers.get('cache-control') === 'no-store',
+      exported.headers.get('cache-control'));
+    ok('the export starts with the header row', exported.text.startsWith('time,connection_id,workspace_id,tool'),
+      exported.text.slice(0, 80));
+    ok('the export carries the calls this run made', exported.text.includes('read_file'),
+      exported.text.slice(0, 200));
+    // No cell may start a formula: the log holds values the model chose.
+    let formulaCells = 0;
+    for (const line of exported.text.split('\n').slice(1)) {
+      if (!line) continue;
+      for (const cell of line.split(',')) {
+        const bare = cell.replace(/^"/, '');
+        if (/^[=+\-@]/.test(bare)) formulaCells++;
+      }
+    }
+    ok('no exported cell starts a formula', formulaCells === 0, `${formulaCells} cells did`);
+    const exportNoSession = await panelRaw('/api/audit/export');
+    ok('the export needs a session', exportNoSession.status === 401, `got ${exportNoSession.status}`);
+
+    // ------------------------------------------------ M5: the handoff panel
+    section('10h. Handoff prompt and rules');
+    const prompt = await panelReq('/api/handoff/prompt?workspace_id=selftest');
+    ok('the panel returns a continuation prompt', prompt.status === 200, `got ${prompt.status}`);
+    ok('the prompt tells the next session to read the handoff',
+      /workspace_status/.test(prompt.json?.prompt || '') && /read_handoff/.test(prompt.json?.prompt || ''),
+      String(prompt.json?.prompt || '').slice(0, 200));
+    ok('the prompt names the workspace', String(prompt.json?.prompt || '').includes('selftest'));
+    const promptUnknown = await panelReq('/api/handoff/prompt?workspace_id=nope');
+    ok('an unknown workspace has no prompt', promptUnknown.status === 404, `got ${promptUnknown.status}`);
+
+    const agentsAbs = join(wsPath, 'AGENTS.md');
+    const before = existsSync(agentsAbs) ? readFileSync(agentsAbs, 'utf8') : null;
+    const install = await panelReq('/api/handoff/rules', panelPost({ workspace_id: 'selftest' }));
+    ok('the handoff rule is installed', install.status === 200 && install.json?.added === true,
+      `${install.status} ${install.text.slice(0, 160)}`);
+    const after = readFileSync(agentsAbs, 'utf8');
+    ok('the rule mentions both handoff tools',
+      after.includes('write_handoff') && after.includes('read_handoff'));
+    if (before !== null) ok('an existing AGENTS.md was not replaced', after.startsWith(before),
+      after.slice(0, 120));
+    const installAgain = await panelReq('/api/handoff/rules', panelPost({ workspace_id: 'selftest' }));
+    ok('installing twice adds one copy', installAgain.json?.added === false, installAgain.text.slice(0, 160));
+    ok('the file has one copy of the rule',
+      (readFileSync(agentsAbs, 'utf8').match(/cyrene-bridge:handoff-rules/g) || []).length === 1);
+    const rulesNoSession = await panelRaw('/api/handoff/rules', panelPost({ workspace_id: 'selftest' }));
+    ok('installing the rule needs a session', rulesNoSession.status === 401, `got ${rulesNoSession.status}`);
 
     const revoke = await panelReq('/api/policies/revoke', panelPost({ connection_id: connId, workspace_id: 'selftest' }));
     ok('grant can be revoked', revoke.status === 200);

@@ -16,6 +16,7 @@ import (
 
 	"github.com/arisvia/cyrene-bridge/internal/config"
 	"github.com/arisvia/cyrene-bridge/internal/mcpserver"
+	"github.com/arisvia/cyrene-bridge/internal/notify"
 	"github.com/arisvia/cyrene-bridge/internal/oauth"
 	"github.com/arisvia/cyrene-bridge/internal/panel"
 	"github.com/arisvia/cyrene-bridge/internal/policy"
@@ -79,6 +80,10 @@ func run() error {
 	mcpSrv.SetPublisher(panelSrv.Events())
 	// The panel's stop button ends a process tree, which the tool layer owns.
 	panelSrv.SetJobControl(mcpSrv)
+	// An approval created while the panel is in a background tab would wait
+	// out its TTL with nobody looking, so a desktop notification says that a
+	// decision is needed. -no-notify turns it off.
+	mcpSrv.SetNotifier(notify.New(!cfg.NoNotify))
 
 	mux := http.NewServeMux()
 

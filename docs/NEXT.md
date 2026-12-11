@@ -292,14 +292,22 @@ M1 实现完成后做了两轮独立代码审查（安全 + 正确性），修�
 本机任意进程（以及配合 Host 不校验时的任意恶意网页）都能直接授予工作区读权限。现在面板要求
 密码登录会话 + 写操作 CSRF 令牌 + 精确同源 Origin，Host 白名单也提升为全局中间件。
 
-### M1 之后的待办
+### M1 之后的待办（截至 M5 的现状）
 
-- 面板目前是内嵌单文件 HTML（`internal/panel/html.go`），M2 起按 DATA.md §1 换成 SolidJS + Vite + `embed.FS`；
-  届时移除 CSP 里的 `'unsafe-inline'`。
-- 面板密码会话已提前实现（Argon2id + HMAC cookie + CSRF）。放开远程面板前还需要 HTTPS 下的 `Secure` cookie 与登录审计。
+- 面板仍是内嵌单文件 HTML（`internal/panel/html.go`），**没有**换成 SolidJS + Vite。
+  换成前端框架时要移除 CSP 里的 `'unsafe-inline'`。当前规模下内嵌单文件够用，未做。
+- 面板密码会话已实现（Argon2id + HMAC cookie + CSRF）。放开远程面板前还需要 HTTPS 下的 `Secure` cookie
+  与登录审计。
 - 决策 9（`-dcr-token`）仍未定：M1 实测不需要它也能走通 DCR，保持关闭。
-- `ListConnections` 的 `first_seen` / `last_seen` 语义仍不准（见 REVIEW.md），M2 加 `created_at` 列时修。
+- `ListConnections` 的 `first_seen` / `last_seen` 语义仍不准（由 `expires_at` 反推，refresh 延长后失真）。
 - 令牌签发（access + refresh）应合并为单事务；`client_secret_post` 分支缺少测试。
+- **M5 之后**：`write_handoff` 与 `read_handoff` 之外没有 `delete_handoff`；交接说明只能被整体替换，
+  不能按小节改。
+
+### 全部里程碑之后的状态
+
+M1–M5 均已实现并通过两轮独立审查。自测 396 项全绿、`go test -race` 全绿。
+**唯一剩下的用户侧动作是 Gemini 网页端实连**（见上文「留给用户的一步」）。
 ## 4. 给新会话的提示
 
 - 本项目与 `C:\Code\cyrene-gateway` **无关**，不要去改网关。

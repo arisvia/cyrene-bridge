@@ -86,6 +86,17 @@ details summary{cursor:pointer;color:var(--muted);font-size:.85rem;margin-top:.4
 </section>
 
 <section>
+<h2>交接</h2>
+<p class="muted">在 Antigravity 收尾后切到 Gemini 网页端时，复制这段提示词粘贴到新会话里。</p>
+<div class="row" style="margin-bottom:.6rem">
+<select id="handoffWs"></select>
+<button id="btnPrompt">生成继续提示词</button>
+<button id="btnRules" title="把交接约定追加到该工作区的 AGENTS.md（不会覆盖已有内容）">安装交接规则</button>
+</div>
+<textarea id="handoffPrompt" rows="7" readonly hidden style="width:100%"></textarea>
+</section>
+
+<section>
 <h2>工作区</h2>
 <div id="workspaces"></div>
 <div class="row" style="margin-top:.75rem">
@@ -115,6 +126,8 @@ details summary{cursor:pointer;color:var(--muted);font-size:.85rem;margin-top:.4
 <option value="rejected">rejected</option></select>
 <button id="btnFilter">筛选</button>
 <button id="btnFilterClear">清除</button>
+<span style="flex:1"></span>
+<button id="btnExport" title="按当前筛选条件导出为 CSV">导出 CSV</button>
 </div>
 <div id="audit"></div>
 </section>
@@ -193,6 +206,7 @@ function render(){
     '</table>' : '<div class="empty">没有待配对的请求。</div>';
 
   const ws = status.workspaces || [];
+  refreshHandoffWorkspaces();
   $('workspaces').innerHTML = ws.length ? '<table><tr><th>短名</th><th>路径</th><th>默认</th></tr>' +
     ws.map(w => '<tr><td><code>' + esc(w.id) + '</code></td><td><code>' + esc(w.path) + '</code></td><td>' +
       (w.is_default ? '是' : '') + '</td></tr>').join('') + '</table>'
@@ -306,6 +320,19 @@ function fillToolOptions(){
 }
 
 $('btnFilter').onclick = () => refreshAudit();
+// The export carries the same filters as the view, so what is downloaded is
+// what the owner was looking at.
+$('btnExport').onclick = () => {
+  const params = new URLSearchParams();
+  for (const [id, key] of [['filterTool','tool'], ['filterPerm','permission'], ['filterOutcome','outcome']]) {
+    const v = $(id).value;
+    if (v) params.set(key, v);
+  }
+  const qs = params.toString();
+  // A plain navigation rather than fetch: the browser handles the download,
+  // and the session cookie travels with it the way it does for any page.
+  window.location.href = '/api/audit/export' + (qs ? '?' + qs : '');
+};
 $('btnFilterClear').onclick = () => {
   for (const id of ['filterTool','filterPerm','filterOutcome']) $(id).value = '';
   refreshAudit();
@@ -444,6 +471,40 @@ $('btnApprove').onclick = async () => {
   toast('已批准连接身份（未授予任何工作区权限）');
   await refresh();
 };
+// The handoff. The prompt is shown before it is copied, so the owner reads
+// what they are about to paste rather than trusting a button.
+async function refreshHandoffWorkspaces(){
+  const ws = (status && status.workspaces) || [];
+  const sel = $('handoffWs');
+  if (sel.options.length !== ws.length) {
+    sel.innerHTML = ws.map(w => '<option value="' + esc(w.id) + '">' + esc(w.id) + '</option>').join('');
+  }
+}
+
+$('btnPrompt').onclick = async () => {
+  const ws = $('handoffWs').value;
+  if (!ws) { toast('先登记工作区'); return; }
+  try {
+    const d = await api('/api/handoff/prompt?workspace_id=' + encodeURIComponent(ws));
+    const el = $('handoffPrompt');
+    el.value = d.prompt || '';
+    el.hidden = false;
+    el.select();
+    try { await navigator.clipboard.writeText(el.value); toast('已复制到剪贴板'); }
+    catch (e) { toast('已生成，请手动复制'); }
+  } catch (e) {}
+};
+
+$('btnRules').onclick = async () => {
+  const ws = $('handoffWs').value;
+  if (!ws) { toast('先登记工作区'); return; }
+  try {
+    const d = await api('/api/handoff/rules', {workspace_id: ws});
+    toast(d.added ? '已追加到 AGENTS.md' : 'AGENTS.md 里已经有这段规则');
+    await refresh();
+  } catch (e) {}
+};
+
 $('btnAddWs').onclick = async () => {
   await api('/api/workspaces', {id: $('wsId').value, path: $('wsPath').value, is_default: $('wsDefault').checked});
   $('wsId').value = ''; $('wsPath').value = ''; $('wsDefault').checked = false;
