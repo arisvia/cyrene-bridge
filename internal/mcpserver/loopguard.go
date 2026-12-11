@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"sync"
 	"time"
 
@@ -51,6 +52,12 @@ import (
 // would refuse work the owner asked for.
 const loopWindow = 2 * time.Minute
 
+// loopAuditInterval is how often a loop refusal for one connection and tool may
+// be recorded. The refusal itself happens on every repeat; only the audit row
+// is coalesced, so a client that keeps repeating cannot grow the log at its own
+// request rate.
+const loopAuditInterval = time.Minute
+
 // loopThreshold is how many identical consecutive calls are allowed. The third
 // is refused, so a legitimate double check still runs and a tight retry loop
 // does not get to create a third card or a third process.
@@ -95,6 +102,9 @@ type loopEntry struct {
 type loopGuard struct {
 	mu      sync.Mutex
 	entries map[string]*loopEntry
+	// lastAudit is when a loop refusal was last recorded, per connection and
+	// tool, so a client cannot write audit rows at its own request rate.
+	lastAudit map[string]time.Time
 	// now is replaceable so the idle pruning can be tested without sleeping.
 	now func() time.Time
 }
@@ -178,12 +188,65 @@ func (g *loopGuard) observe(connID string, fp [32]byte) (repeats int, tripped bo
 	return e.repeats, e.repeats >= loopThreshold
 }
 
-// forget drops a connection's state. A connection whose tokens are gone must
-// not carry a stale count into a later identity.
+// ForgetConnection drops a connection's loop state. The panel calls it when it
+// revokes a connection, so an entry never outlives the identity it belongs to.
+//
+// The count could not be inherited in practice — a connection id is derived
+// from a random refresh token, so a later pairing gets a new one — but the
+// guard is the only place holding per-connection state that revocation does not
+// already clear, and leaving it behind would be holding it for nobody.
+func (s *Server) ForgetConnection(connID string) {
+	if s == nil || s.loops == nil {
+		return
+	}
+	s.loops.forget(connID)
+}
+
+// auditAllowed reports whether a loop refusal for this connection and tool may
+// be recorded now. One row per window is enough to show that a loop happened;
+// the count in the row says how far it went.
+func (g *loopGuard) auditAllowed(connID, tool string) bool {
+	key := connID + "\x00" + tool
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	now := g.now()
+	if g.lastAudit == nil {
+		g.lastAudit = map[string]time.Time{}
+	}
+	// The table is bounded by the same ceiling as the entries, so a client
+	// cannot grow it by varying the tool name.
+	if len(g.lastAudit) >= maxLoopEntries {
+		for k, at := range g.lastAudit {
+			if now.Sub(at) > loopAuditInterval {
+				delete(g.lastAudit, k)
+			}
+		}
+		if len(g.lastAudit) >= maxLoopEntries {
+			return false
+		}
+	}
+	if at, ok := g.lastAudit[key]; ok && now.Sub(at) < loopAuditInterval {
+		return false
+	}
+	g.lastAudit[key] = now
+	return true
+}
+
+// forget drops a connection's state.
 func (g *loopGuard) forget(connID string) {
 	g.mu.Lock()
 	delete(g.entries, connID)
 	g.mu.Unlock()
+}
+
+// Prune drops entries that have not been used recently. It is exported for the
+// tests: pruning inside observe only happens when the table is full, so a test
+// that has to fill the table to reach it is testing the table size rather than
+// the pruning.
+func (g *loopGuard) Prune() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.pruneLocked(g.now())
 }
 
 // pruneLocked removes entries that have not been used recently.
@@ -207,7 +270,15 @@ func (g *loopGuard) middleware(s *Server) mcp.Middleware {
 				return next(ctx, method, req)
 			}
 			params, ok := req.GetParams().(*mcp.CallToolParamsRaw)
-			if !ok || pollTools[params.Name] {
+			if !ok {
+				// Not a type this build knows. Letting it through silently
+				// would turn a guard into a comment the moment the SDK changes
+				// the params type, and nothing would say so.
+				slog.Warn("the loop guard could not read the tool call's parameters; "+
+					"the call was not counted", "method", method)
+				return next(ctx, method, req)
+			}
+			if pollTools[params.Name] {
 				return next(ctx, method, req)
 			}
 			extra := req.GetExtra()
@@ -225,12 +296,26 @@ func (g *loopGuard) middleware(s *Server) mcp.Middleware {
 
 			// Refused before the handler runs, so nothing was executed and no
 			// approval card was created.
-			_ = s.store.Audit(ctx, store.AuditEntry{
-				ConnectionID: connID,
-				Tool:         params.Name,
-				ArgsSummary:  fmt.Sprintf("repeats=%d", repeats),
-				Outcome:      "loop_detected",
-			})
+			// The tool name is whatever the client sent, and the request body is
+			// capped at 1 MiB, so it is bounded here the same way every other
+			// audit summary is. A name that is not a tool this build registers
+			// is not a tool at all, and recording it verbatim would put a
+			// megabyte of client text in the log.
+			name := params.Name
+			if len(name) > maxAuditSummary {
+				name = name[:maxAuditSummary]
+			}
+			// One row per refusal would let a client that keeps repeating a call
+			// write audit rows at its own request rate. The refusal still
+			// happens every time; only the record is coalesced.
+			if g.auditAllowed(connID, name) {
+				_ = s.store.Audit(ctx, store.AuditEntry{
+					ConnectionID: connID,
+					Tool:         name,
+					ArgsSummary:  fmt.Sprintf("repeats=%d", repeats),
+					Outcome:      "loop_detected",
+				})
+			}
 			if s.events != nil {
 				s.events.Publish("loop_detected", map[string]any{
 					"connection_id": connID,

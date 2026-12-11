@@ -51,6 +51,10 @@ type JobControl interface {
 	StopJobsForWorkspace(connectionID, workspaceID, reason string) int
 	// JobLogTail returns the end of a job's two streams and their full sizes.
 	JobLogTail(id string, tailBytes int64) (stdout, stderr string, outSize, errSize int64, err error)
+	// ForgetConnection drops whatever the tool layer remembers about a
+	// connection that no longer exists. Revoking a connection has to clear its
+	// loop count too, or an entry outlives the identity it belongs to.
+	ForgetConnection(connectionID string)
 }
 
 // New returns a panel Server. auth must be non-nil: every route but login
@@ -581,6 +585,11 @@ func (p *Server) handleRevokeConnection(w http.ResponseWriter, r *http.Request) 
 	stopped := 0
 	if p.jobs != nil {
 		stopped = p.jobs.StopJobsForConnection(body.ConnectionID, "the connection was revoked")
+		// The loop guard's count for this identity goes with it. The connection
+		// id is derived from a random refresh token, so a later pairing gets a
+		// new one and cannot inherit the count anyway — but an entry that
+		// outlives its connection is state the bridge is holding for nobody.
+		p.jobs.ForgetConnection(body.ConnectionID)
 	}
 	p.events.Publish("connection_revoked", map[string]string{"connection_id": body.ConnectionID})
 	util.WriteJSON(w, http.StatusOK, map[string]any{"revoked": true, "jobs_stopped": stopped})

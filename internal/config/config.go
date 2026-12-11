@@ -170,12 +170,18 @@ func envStr(key, def string) string {
 }
 
 func envBool(key string, def bool) bool {
-	if v, ok := os.LookupEnv(key); ok && v != "" {
-		if b, err := strconv.ParseBool(v); err == nil {
-			return b
-		}
+	v, ok := os.LookupEnv(key)
+	if !ok || v == "" {
+		return def
 	}
-	return def
+	if b, err := strconv.ParseBool(v); err == nil {
+		return b
+	}
+	// An unparseable value is treated as true, not as the default. This switch
+	// turns notifications off, so falling back to the default on a value the
+	// owner typed as "yes" or "on" would leave notifications on while the
+	// owner believed they were off.
+	return true
 }
 
 func envInt(key string, def int) int {

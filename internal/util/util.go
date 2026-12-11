@@ -131,3 +131,26 @@ func IsLocalRequest(r *http.Request) bool {
 	parsed := net.ParseIP(ip)
 	return parsed != nil && parsed.IsLoopback()
 }
+
+// TruncateUTF8 shortens s to at most n bytes without splitting a character.
+//
+// Three places were cutting at a byte offset and producing invalid UTF-8: a
+// label in the handoff note, a name in the continuation prompt, and a cell in
+// the audit export. A CJK name cut mid-character becomes bytes no decoder
+// accepts, and in the note's case the next read_handoff then treats the file as
+// binary and refuses it — the bridge would have made its own handoff unreadable.
+func TruncateUTF8(s string, n int) string {
+	if n <= 0 {
+		return ""
+	}
+	if len(s) <= n {
+		return s
+	}
+	// Walk back to a rune boundary: a continuation byte has its top two bits
+	// set to 10, so any byte that is not one starts a character.
+	cut := n
+	for cut > 0 && (s[cut]&0xC0) == 0x80 {
+		cut--
+	}
+	return s[:cut]
+}

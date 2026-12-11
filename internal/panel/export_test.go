@@ -34,6 +34,10 @@ func readCSV(t *testing.T, body string) [][]string {
 
 // ------------------------------------------------------------------- basics
 
+// The export's header and its columns must line up by name. A row joined into
+// one string and searched for substrings cannot tell two columns apart: the
+// correctness review swapped connection_id and workspace_id and every test
+// stayed green, because both values were simply "somewhere in the row".
 func TestTheExportReturnsCSV(t *testing.T) {
 	h := newPanelHarness(t)
 	writeAudit(t, h, "path=README.md", "read_file", "executed")
@@ -57,13 +61,54 @@ func TestTheExportReturnsCSV(t *testing.T) {
 	if len(rows) != 2 {
 		t.Fatalf("%d rows, want a header and one record:\n%s", len(rows), body)
 	}
-	if strings.Join(rows[0], ",") != strings.Join(exportColumns, ",") {
-		t.Errorf("header = %v, want %v", rows[0], exportColumns)
+	if len(rows[0]) != len(exportColumns) {
+		t.Fatalf("the header has %d columns, want %d", len(rows[0]), len(exportColumns))
 	}
-	joined := strings.Join(rows[1], ",")
-	if !strings.Contains(joined, "read_file") || !strings.Contains(joined, "path=README.md") {
-		t.Errorf("the record does not carry the entry: %v", rows[1])
+	// Each cell is looked up by its column name, so a column that moves or
+	// swaps fails here rather than passing as "the value is somewhere".
+	cell := func(name string) string {
+		i := indexOfColumn(t, name)
+		if i >= len(rows[1]) {
+			t.Fatalf("the record has %d cells, so column %q is missing", len(rows[1]), name)
+		}
+		return rows[1][i]
 	}
+	for i, name := range exportColumns {
+		if rows[0][i] != name {
+			t.Errorf("header column %d = %q, want %q", i, rows[0][i], name)
+		}
+	}
+	if got := cell("tool"); got != "read_file" {
+		t.Errorf("tool = %q, want read_file", got)
+	}
+	if got := cell("args_summary"); !strings.Contains(got, "path=README.md") {
+		t.Errorf("args_summary = %q, want the summary", got)
+	}
+	if got := cell("outcome"); got != "executed" {
+		t.Errorf("outcome = %q, want executed", got)
+	}
+	if got := cell("connection_id"); got != "conn1" {
+		t.Errorf("connection_id = %q, want conn1", got)
+	}
+	if got := cell("workspace_id"); got != "proj" {
+		t.Errorf("workspace_id = %q, want proj", got)
+	}
+	if got := cell("permission_key"); got != "write" {
+		t.Errorf("permission_key = %q, want write", got)
+	}
+}
+
+// indexOfColumn returns a column's position, failing when the name is not in
+// the header at all.
+func indexOfColumn(t *testing.T, name string) int {
+	t.Helper()
+	for i, c := range exportColumns {
+		if c == name {
+			return i
+		}
+	}
+	t.Fatalf("column %q is not in the header %v", name, exportColumns)
+	return -1
 }
 
 // The export shares the on-screen log's filters, so what is exported is what
@@ -215,9 +260,8 @@ func TestAWertWithSeparatorsStaysOneCell(t *testing.T) {
 	if len(rows[1]) != len(exportColumns) {
 		t.Fatalf("the record has %d cells, want %d: %v", len(rows[1]), len(exportColumns), rows[1])
 	}
-	// The summary is column 6 (args_summary).
-	if rows[1][6] != tricky {
-		t.Errorf("the summary round-tripped as %q, want %q", rows[1][6], tricky)
+	if got := rows[1][indexOfColumn(t, "args_summary")]; got != tricky {
+		t.Errorf("the summary round-tripped as %q, want %q", got, tricky)
 	}
 }
 
@@ -244,23 +288,43 @@ func TestTheExportIsBounded(t *testing.T) {
 		t.Errorf("the export returned %d records, want the panel's ceiling of %d",
 			len(rows)-1, maxExportRows)
 	}
-	// A truncated export says so, or the owner keeps a short file believing it
-	// is the whole log.
+	// The extra row was asked for and dropped, which is what distinguishes
+	// "there is more" from "there is exactly this much".
 	if header.Get("X-Cyrene-Bridge-Truncated") != "true" {
 		t.Error("a truncated export does not say it was truncated")
 	}
 }
 
 // An export that returns everything says nothing about truncation, so the
-// header is not set for a complete one.
+// header is not set for a complete one — including the boundary where the log
+// holds exactly as many rows as the export returns.
+//
+// That boundary is the whole point: with exactly maxExportRows rows the query
+// cannot say whether a further row exists, and marking it truncated would tell
+// the owner to go looking for records that are not there.
 func TestACompleteExportIsNotMarkedTruncated(t *testing.T) {
-	h := newPanelHarness(t)
-	for i := range 10 {
-		writeAudit(t, h, "path=f"+strconv.Itoa(i)+".txt", "read_file", "executed")
-	}
-	_, header, _ := h.getResponse(t, "/api/audit/export")
-	if got := header.Get("X-Cyrene-Bridge-Truncated"); got != "" {
-		t.Errorf("X-Cyrene-Bridge-Truncated = %q, want it absent", got)
+	for _, tc := range []struct {
+		name string
+		rows int
+	}{
+		{"a few rows", 10},
+		{"one below the ceiling", maxExportRows - 1},
+		{"exactly the ceiling", maxExportRows},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newPanelHarness(t)
+			for i := range tc.rows {
+				writeAudit(t, h, "path=f"+strconv.Itoa(i)+".txt", "read_file", "executed")
+			}
+			_, header, body := h.getResponse(t, "/api/audit/export")
+			if got := header.Get("X-Cyrene-Bridge-Truncated"); got != "" {
+				t.Errorf("X-Cyrene-Bridge-Truncated = %q, want it absent", got)
+			}
+			rows := readCSV(t, body)
+			if len(rows)-1 != tc.rows {
+				t.Errorf("the export returned %d records, want all %d", len(rows)-1, tc.rows)
+			}
+		})
 	}
 }
 
@@ -322,5 +386,36 @@ func TestTheExportIsFlushed(t *testing.T) {
 	}
 	if !strings.HasSuffix(body, "\n") {
 		t.Error("the export does not end with a newline, so the last row may be incomplete")
+	}
+}
+
+// Every cell of a row goes through the formula guard, including the two
+// numbers.
+//
+// Nothing writes a negative duration or exit code today, so the path is
+// unreachable through the endpoint — but a column that skips the guard is a
+// column a later change can quietly bypass it through, and "-5" starts with a
+// character a spreadsheet reads as a formula. The row builder is therefore
+// tested directly, where a negative value can be supplied.
+func TestTheNumericColumnsAreGuardedToo(t *testing.T) {
+	negative := -5
+	row := auditRow(store.AuditEntry{
+		At: 1, ConnectionID: "conn1", WorkspaceID: "proj", Tool: "run_command",
+		PermissionKey: "command", ArgsSummary: "command=x", Outcome: "executed",
+		DurationMS: int64(negative), ExitCode: &negative,
+	})
+	if len(row) != len(exportColumns) {
+		t.Fatalf("the row has %d cells, want %d", len(row), len(exportColumns))
+	}
+	for _, name := range []string{"duration_ms", "exit_code"} {
+		i := indexOfColumn(t, name)
+		cell := row[i]
+		if cell == "" {
+			continue
+		}
+		switch cell[0] {
+		case '=', '+', '-', '@':
+			t.Errorf("%s = %q starts with a formula character", name, cell)
+		}
 	}
 }

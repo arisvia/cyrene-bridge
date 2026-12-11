@@ -300,10 +300,26 @@ func TestTheGuardStoresNoArguments(t *testing.T) {
 			if strings.Contains(v.String(), secret) {
 				t.Errorf("%s carries the arguments: %q", path, v.String())
 			}
-		case reflect.Slice:
+		case reflect.Slice, reflect.Array:
+			// Arrays as well as slices: loopEntry already has a [32]byte field,
+			// so an implementation that stored the arguments in a fixed array
+			// would have walked straight past a slice-only check. Bytes on an
+			// array are readable only when it is addressable, which a field
+			// reached through a pointer is.
 			if v.Type().Elem().Kind() == reflect.Uint8 {
-				if strings.Contains(string(v.Bytes()), secret) {
-					t.Errorf("%s carries the arguments: %q", path, v.Bytes())
+				if v.CanAddr() {
+					if strings.Contains(string(v.Bytes()), secret) {
+						t.Errorf("%s carries the arguments: %q", path, v.Bytes())
+					}
+					return
+				}
+				// Not addressable: read it element by element instead.
+				var b strings.Builder
+				for i := range v.Len() {
+					b.WriteByte(byte(v.Index(i).Uint()))
+				}
+				if strings.Contains(b.String(), secret) {
+					t.Errorf("%s carries the arguments: %q", path, b.String())
 				}
 				return
 			}
@@ -338,25 +354,49 @@ func TestTheGuardStoresNoArguments(t *testing.T) {
 
 // The per-connection table is bounded, so a bridge that runs for months does
 // not accumulate an entry per connection ever seen.
+//
+// The second assertion checks the eviction order rather than "the newest
+// survived": the connection being observed is written after the eviction runs,
+// so it can never be evicted and an assertion about it cannot fail. What the
+// policy actually promises is that the least recently used entry goes.
 func TestTheGuardTableIsBounded(t *testing.T) {
 	g := newLoopGuard()
 	now := time.Now()
 	g.now = func() time.Time { return now }
 
-	for i := range maxLoopEntries * 3 {
+	// Fill the table, oldest first, so the order is known.
+	for i := range maxLoopEntries {
+		now = now.Add(time.Second)
 		g.observe(fmt.Sprintf("conn%d", i), [32]byte{byte(i)})
 	}
-	if len(g.entries) > maxLoopEntries {
-		t.Errorf("the table holds %d entries, want at most %d", len(g.entries), maxLoopEntries)
+	if len(g.entries) != maxLoopEntries {
+		t.Fatalf("%d entries, want %d", len(g.entries), maxLoopEntries)
 	}
-	// Eviction only ever resets a count, which is the benign direction: the
-	// most recent connection is still tracked.
-	if _, ok := g.entries[fmt.Sprintf("conn%d", maxLoopEntries*3-1)]; !ok {
-		t.Error("the newest connection was evicted")
+
+	// One more arrives: the table stays at the ceiling, and the oldest entry —
+	// conn0, untouched since the first insert — is the one that goes.
+	now = now.Add(time.Second)
+	g.observe("newcomer", [32]byte{0xFF})
+	if len(g.entries) != maxLoopEntries {
+		t.Errorf("%d entries, want the ceiling of %d", len(g.entries), maxLoopEntries)
+	}
+	if _, ok := g.entries["conn0"]; ok {
+		t.Error("the least recently used entry survived while a newer one was evicted")
+	}
+	if _, ok := g.entries["conn1"]; !ok {
+		t.Error("a more recent entry was evicted in place of the oldest")
+	}
+	if _, ok := g.entries["newcomer"]; !ok {
+		t.Error("the connection that just arrived was not recorded")
 	}
 }
 
 // An entry untouched for longer than the idle window is dropped.
+//
+// Prune is called directly rather than reached by filling the table. Pruning
+// inside observe only happens when the table is full, so a test that filled it
+// was measuring the table size: the correctness review found that removing the
+// prune entirely left that test green.
 func TestIdleEntriesArePruned(t *testing.T) {
 	g := newLoopGuard()
 	now := time.Now()
@@ -364,14 +404,35 @@ func TestIdleEntriesArePruned(t *testing.T) {
 
 	g.observe("conn1", [32]byte{1})
 	g.observe("conn2", [32]byte{2})
-	now = now.Add(loopEntryIdle + time.Minute)
 
-	// Pruning happens when the table is full, so fill it and look.
-	for i := range maxLoopEntries {
-		g.observe(fmt.Sprintf("filler%d", i), [32]byte{byte(i)})
+	// Not yet idle: both survive.
+	now = now.Add(loopEntryIdle - time.Minute)
+	g.Prune()
+	if len(g.entries) != 2 {
+		t.Fatalf("%d entries survived an early prune, want 2", len(g.entries))
 	}
-	if _, ok := g.entries["conn1"]; ok {
-		t.Error("an idle entry survived pruning")
+
+	now = now.Add(2 * time.Minute)
+	g.Prune()
+	if len(g.entries) != 0 {
+		t.Errorf("%d entries survived the idle window, want 0", len(g.entries))
+	}
+}
+
+// A pruned entry loses its count, which is the benign direction.
+func TestAPrunedEntryStartsAgain(t *testing.T) {
+	g := newLoopGuard()
+	now := time.Now()
+	g.now = func() time.Time { return now }
+
+	fp := [32]byte{5}
+	for range loopThreshold - 1 {
+		g.observe("conn1", fp)
+	}
+	now = now.Add(loopEntryIdle + time.Minute)
+	g.Prune()
+	if _, tripped := g.observe("conn1", fp); tripped {
+		t.Error("a pruned entry kept its count")
 	}
 }
 
@@ -524,12 +585,20 @@ func TestTheSameCallLaterIsNotALoop(t *testing.T) {
 }
 
 // Repeats inside the window still count, which is what makes the guard work.
+//
+// The window is anchored on the **previous** call, not on the first one, and
+// the two are only distinguishable when the gaps add up to more than the window
+// while each one stays under it. With one-second gaps the third call is inside
+// the window however it is measured, so the correctness review's mutant that
+// stopped refreshing the timestamp passed every other test.
 func TestRepeatsInsideTheWindowStillCount(t *testing.T) {
 	g := newLoopGuard()
 	now := time.Now()
 	g.now = func() time.Time { return now }
 
 	fp := [32]byte{9}
+
+	// Quick repeats: the third is refused.
 	for i := range loopThreshold - 1 {
 		now = now.Add(time.Second)
 		if _, tripped := g.observe("conn1", fp); tripped {
@@ -539,5 +608,95 @@ func TestRepeatsInsideTheWindowStillCount(t *testing.T) {
 	now = now.Add(time.Second)
 	if _, tripped := g.observe("conn1", fp); !tripped {
 		t.Error("the third quick repeat was not refused")
+	}
+
+	// Gaps under the window that add up to more than it. Each call is within
+	// the window of the one before, so the count must keep climbing even though
+	// the span from the first call exceeds the window.
+	g2 := newLoopGuard()
+	t2 := time.Now()
+	g2.now = func() time.Time { return t2 }
+	for i := range loopThreshold - 1 {
+		t2 = t2.Add(loopWindow / 2)
+		if _, tripped := g2.observe("conn1", fp); tripped {
+			t.Fatalf("call %d was refused too early", i+1)
+		}
+	}
+	t2 = t2.Add(loopWindow / 2)
+	if _, tripped := g2.observe("conn1", fp); !tripped {
+		t.Error("the third repeat was not refused: the window is anchored on the " +
+			"first call rather than on the previous one")
+	}
+
+	// A gap past the window is not a loop, whichever call it follows.
+	g3 := newLoopGuard()
+	t3 := time.Now()
+	g3.now = func() time.Time { return t3 }
+	g3.observe("conn1", fp)
+	t3 = t3.Add(loopWindow + time.Second)
+	g3.observe("conn1", fp)
+	t3 = t3.Add(loopWindow + time.Second)
+	if _, tripped := g3.observe("conn1", fp); tripped {
+		t.Error("calls further apart than the window were refused as a loop")
+	}
+}
+
+// The walk that looks for stored arguments must reach a fixed-size array as
+// well as a slice.
+//
+// The guard already has one array field — the [32]byte fingerprint — so an
+// implementation that kept the arguments in a fixed array would be exactly the
+// shape a slice-only check walks past. The correctness review built that
+// mutant and it survived.
+func TestTheWalkReachesAnArrayField(t *testing.T) {
+	type withArray struct {
+		fp  [32]byte
+		raw [512]byte
+	}
+	secret := "ARRAY-SECRET-MARKER"
+	var v withArray
+	copy(v.raw[:], secret)
+
+	found := false
+	var walk func(rv reflect.Value, path string)
+	walk = func(rv reflect.Value, path string) {
+		switch rv.Kind() {
+		case reflect.String:
+			if strings.Contains(rv.String(), secret) {
+				found = true
+			}
+		case reflect.Slice, reflect.Array:
+			if rv.Type().Elem().Kind() == reflect.Uint8 {
+				if rv.CanAddr() {
+					if strings.Contains(string(rv.Bytes()), secret) {
+						found = true
+					}
+					return
+				}
+				var b strings.Builder
+				for i := range rv.Len() {
+					b.WriteByte(byte(rv.Index(i).Uint()))
+				}
+				if strings.Contains(b.String(), secret) {
+					found = true
+				}
+				return
+			}
+			for i := range rv.Len() {
+				walk(rv.Index(i), fmt.Sprintf("%s[%d]", path, i))
+			}
+		case reflect.Struct:
+			for i := range rv.NumField() {
+				walk(rv.Field(i), path+"."+rv.Type().Field(i).Name)
+			}
+		case reflect.Pointer, reflect.Interface:
+			if !rv.IsNil() {
+				walk(rv.Elem(), path)
+			}
+		}
+	}
+	walk(reflect.ValueOf(&v), "entry")
+	if !found {
+		t.Error("a secret held in an array field was not found: the walk cannot see arrays")
 	}
 }

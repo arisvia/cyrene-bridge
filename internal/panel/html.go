@@ -123,7 +123,8 @@ details summary{cursor:pointer;color:var(--muted);font-size:.85rem;margin-top:.4
 <select id="filterOutcome"><option value="">全部结果</option>
 <option value="executed">executed</option><option value="denied">denied</option>
 <option value="pending">pending</option><option value="error">error</option>
-<option value="rejected">rejected</option></select>
+<option value="rejected">rejected</option>
+<option value="loop_detected">loop_detected</option></select>
 <button id="btnFilter">筛选</button>
 <button id="btnFilterClear">清除</button>
 <span style="flex:1"></span>
@@ -592,6 +593,9 @@ function connectEvents(){
   for (const name of ['approval_decided','prefix_removed','policy','policy_revoked']) {
     es.addEventListener(name, () => { refreshPrefixes(); });
   }
+  // A loop the guard refused is why the model stopped, and nothing else in
+  // the panel would say so. Without this the owner sees a stall.
+  es.addEventListener('loop_detected', () => { refreshAudit(); });
 }
 
 $('btnLogin').onclick = async () => {

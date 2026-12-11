@@ -12,6 +12,8 @@ import (
 type recorder struct {
 	mu     sync.Mutex
 	calls  []string
+	titles []string
+	bodies []string
 	err    error
 	delay  time.Duration
 	notify chan struct{}
@@ -27,6 +29,10 @@ func (r *recorder) show(title, body string) error {
 	}
 	r.mu.Lock()
 	r.calls = append(r.calls, title+"\n"+body)
+	// Kept apart as well, so a test can assert on the body alone: a length
+	// check on title+body measures the wrong thing.
+	r.titles = append(r.titles, title)
+	r.bodies = append(r.bodies, body)
 	err := r.err
 	r.mu.Unlock()
 	select {
@@ -57,6 +63,24 @@ func (r *recorder) all() string {
 	return strings.Join(r.calls, "\n---\n")
 }
 
+func (r *recorder) lastBody() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.bodies) == 0 {
+		return ""
+	}
+	return r.bodies[len(r.bodies)-1]
+}
+
+func (r *recorder) lastTitle() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.titles) == 0 {
+		return ""
+	}
+	return r.titles[len(r.titles)-1]
+}
+
 // newTestNotifier returns a Notifier whose clock and desktop are both under
 // the test's control.
 func newTestNotifier(t *testing.T) (*Notifier, *recorder, *time.Time) {
@@ -72,24 +96,47 @@ func newTestNotifier(t *testing.T) (*Notifier, *recorder, *time.Time) {
 // --------------------------------------------------------------- content
 
 // A notification is shown on a lock screen and in a screen share, so it must
-// say that a decision is needed and where to make it — and nothing about what
-// the request would do.
+// say that a decision is needed and where to make it — and nothing else.
+//
+// The assertion is that the body is exactly what waitingBody() returns, byte
+// for byte. A length ceiling is not enough: the correctness review appended a
+// command and a path to the body — 23 bytes, well inside the 160-byte ceiling —
+// and every test stayed green, because the only checks were two substrings and
+// a total that title plus body could never reach.
 func TestTheNotificationCarriesNoDetail(t *testing.T) {
 	n, rec, _ := newTestNotifier(t)
 	n.ApprovalPending()
 
-	text := rec.all()
-	for _, want := range []string{"Approval needed", "panel"} {
-		if !strings.Contains(text, want) {
-			t.Errorf("the notification does not say %q: %q", want, text)
-		}
+	if got := rec.lastTitle(); got != "Approval needed" {
+		t.Errorf("title = %q, want %q", got, "Approval needed")
 	}
-	// The shape is fixed by the package, so nothing a caller could pass can
-	// appear here. What the check really proves is that the text is short and
-	// built from constants: a body long enough to carry a command would have
-	// to come from somewhere.
-	if len(text) > maxTitleBytes+maxBodyBytes+2 {
-		t.Errorf("the notification is %d bytes, too long to be a fixed prompt: %q", len(text), text)
+	// The expected text is spelled out here rather than taken from
+	// waitingBody(): a test that compares the body with the function that
+	// builds it passes whatever that function returns, which is how the
+	// correctness review's mutant — a body with a command and a path appended
+	// — survived an equality check.
+	const want = "A tool call is waiting for your decision. Open the Cyrene Bridge panel."
+	if got := rec.lastBody(); got != want {
+		t.Errorf("body = %q, want exactly %q", got, want)
+	}
+}
+
+// The body is built from constants, so it cannot carry a path, a command or a
+// diff whatever a caller does: ApprovalPending takes no arguments.
+func TestTheNotificationBodyIsAConstant(t *testing.T) {
+	// A compile-time statement of the property: the function has no
+	// parameters, so a request's command or paths cannot reach the text.
+	var f func() = (&Notifier{}).ApprovalPending
+	if f == nil {
+		t.Fatal("unreachable")
+	}
+	// And the constant itself carries nothing but the two things the owner
+	// needs: that a decision is waiting, and where to make it.
+	body := waitingBody()
+	for _, want := range []string{"waiting", "panel"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("the body does not say %q: %q", want, body)
+		}
 	}
 }
 
@@ -182,6 +229,10 @@ func TestTheQuietPeriodIsMeasuredFromTheLastShown(t *testing.T) {
 
 // The counter is bounded, so a long burst cannot produce an unbounded number
 // in the notification's text.
+//
+// The length is checked against the body alone. The earlier version measured
+// title+body, which is the wrong quantity: a body inside its ceiling could fail
+// the check because the title pushed the total over.
 func TestTheSuppressedCountIsBounded(t *testing.T) {
 	n, rec, now := newTestNotifier(t)
 
@@ -192,7 +243,7 @@ func TestTheSuppressedCountIsBounded(t *testing.T) {
 	*now = now.Add(minInterval + time.Second)
 	n.ApprovalPending()
 
-	body := rec.last()
+	body := rec.lastBody()
 	if !strings.Contains(body, itoa(maxCount)) {
 		t.Errorf("the count was not clamped to %d: %q", maxCount, body)
 	}
@@ -274,7 +325,8 @@ func TestBoundDoesNotSplitACharacter(t *testing.T) {
 	// A three-byte character straddling the limit must not be cut in half.
 	s := strings.Repeat("a", maxBodyBytes-1) + "中" + strings.Repeat("b", 20)
 	got := bound(s, maxBodyBytes)
-	if len(got) > maxBodyBytes+len("…") {
+	// The ellipsis is inside the ceiling, so the result is at most n bytes.
+	if len(got) > maxBodyBytes {
 		t.Errorf("bound returned %d bytes for a limit of %d", len(got), maxBodyBytes)
 	}
 	if !strings.HasSuffix(got, "…") {

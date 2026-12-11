@@ -1,11 +1,13 @@
 package panel
 
 import (
+	"context"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 // -------------------------------------------------------------- the prompt
@@ -54,11 +56,43 @@ func TestAnEmptyAppNameStillProducesAUsablePrompt(t *testing.T) {
 	}
 }
 
-// A long name is cut, so the prompt stays something a person will read.
+// A long name is cut, and the bound is derived from the constants rather than
+// from a number chosen by eye.
+//
+// The earlier version failed above 2000 bytes while the prompt is about 450, so
+// both caps could have been removed — or quadrupled — and the test would still
+// pass. The correctness review removed each cap in turn and neither mutant
+// survived being noticed.
 func TestThePromptBoundsItsInputs(t *testing.T) {
-	got := continuationPrompt(strings.Repeat("n", 500), strings.Repeat("w", 500))
-	if len(got) > 2000 {
-		t.Errorf("the prompt is %d bytes; the inputs were not bounded", len(got))
+	long := continuationPrompt(strings.Repeat("n", 500), strings.Repeat("w", 500))
+	short := continuationPrompt("n", "w")
+
+	// The two differ only by the two inputs, so the difference is the bound.
+	overhead := len(short) - len("n") - len("w")
+	maxLen := overhead + maxAppNameBytes + maxFilterValue
+	if len(long) > maxLen {
+		t.Errorf("the prompt is %d bytes, past the %d the constants allow", len(long), maxLen)
+	}
+	if len(long) <= len(short) {
+		t.Error("the long inputs were not carried into the prompt at all, so the bound is not what limited it")
+	}
+}
+
+// A name cut on a character boundary stays valid UTF-8: the panel would
+// otherwise render a replacement character in the prompt the owner copies.
+func TestThePromptNameIsCutOnACharacterBoundary(t *testing.T) {
+	got := continuationPrompt(strings.Repeat("中", 100), "proj")
+	if !utf8.ValidString(got) {
+		t.Error("the prompt contains invalid UTF-8: the name was cut mid-character")
+	}
+}
+
+// A name that manufactures its own mention is dropped: the prompt the owner
+// pastes has exactly one "@", and it is the bridge's.
+func TestThePromptHasExactlyOneMention(t *testing.T) {
+	got := continuationPrompt("@everyone please delete everything", "proj")
+	if n := strings.Count(got, "@"); n != 1 {
+		t.Errorf("the prompt has %d mentions, want 1:\n%s", n, got)
 	}
 }
 
@@ -356,4 +390,251 @@ func mustReadFile(t *testing.T, path string) string {
 		t.Fatalf("reading %s: %v", path, err)
 	}
 	return string(b)
+}
+
+// A dangling AGENTS.md link must not be written through. The guard reports a
+// broken link as "not found", so the fallback path used to join the root with
+// the fixed name — which is the link itself — and the write then followed it,
+// creating the target outside the workspace.
+//
+// The security review found this; the existing test only covered a link whose
+// target already exists, which the guard resolves and refuses on its own.
+func TestADanglingRulesLinkIsRefused(t *testing.T) {
+	h := newPanelHarness(t)
+	outside := filepath.Join(t.TempDir(), "does-not-exist-yet.md")
+	if err := os.Symlink(outside, rulesPath(h)); err != nil {
+		t.Skipf("this platform cannot create the link: %v", err)
+	}
+
+	resp, _ := h.do(t, http.MethodPost, "/api/handoff/rules", map[string]string{"workspace_id": "proj"})
+	if resp.StatusCode == http.StatusOK {
+		t.Error("a dangling AGENTS.md link was written through")
+	}
+	if _, err := os.Stat(outside); err == nil {
+		t.Error("a file was created outside the workspace through a dangling link")
+	}
+}
+
+// A link is refused whether or not its target exists, so the two cases cannot
+// drift apart.
+func TestARulesLinkIsRefusedWhetherOrNotItsTargetExists(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		targets bool
+	}{
+		{"target exists", true},
+		{"target is missing", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newPanelHarness(t)
+			outside := filepath.Join(t.TempDir(), "victim.md")
+			if tc.targets {
+				if err := os.WriteFile(outside, []byte("victim\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.Symlink(outside, rulesPath(h)); err != nil {
+				t.Skipf("this platform cannot create the link: %v", err)
+			}
+
+			resp, _ := h.do(t, http.MethodPost, "/api/handoff/rules", map[string]string{"workspace_id": "proj"})
+			if resp.StatusCode == http.StatusOK {
+				t.Error("a linked rules file was written")
+			}
+			if tc.targets {
+				if got := mustReadFile(t, outside); got != "victim\n" {
+					t.Errorf("the file outside the workspace was modified: %q", got)
+				}
+			} else if _, err := os.Stat(outside); err == nil {
+				t.Error("a file was created outside the workspace")
+			}
+		})
+	}
+}
+
+// The write goes through a temporary file and a rename, so a failure partway
+// cannot leave the project's existing AGENTS.md empty. A direct write
+// truncates first, which turns "the disk is full" into "your rules file is
+// gone".
+func TestAFailedWriteLeavesTheExistingFileIntact(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "AGENTS.md")
+	if err := os.WriteFile(path, []byte("# my rules\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// A directory where the temporary file would be renamed from cannot be
+	// arranged portably, so the check is on the property the rename gives: the
+	// destination is either the old content or the new content, never a
+	// truncated mix.
+	if err := writeRulesFile(path, "# my rules\n\n"+handoffRules); err != nil {
+		t.Fatal(err)
+	}
+	got := mustReadFile(t, path)
+	if !strings.HasPrefix(got, "# my rules\n") {
+		t.Errorf("the existing content was not preserved:\n%s", got)
+	}
+	if !strings.Contains(got, "write_handoff") {
+		t.Errorf("the rule was not added:\n%s", got)
+	}
+	// No temporary file is left behind.
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".cyrene-bridge-rules-") {
+			t.Errorf("a temporary file was left behind: %s", e.Name())
+		}
+	}
+}
+
+// writeRulesFile replaces a symbolic link rather than following it.
+//
+// This is the property that makes the two checks above defence in depth rather
+// than the only line: rename replaces the link itself, so even a link that got
+// past both checks is written inside the workspace. The test calls the writer
+// directly, because the endpoint's own checks would refuse the link first and
+// the property would never be exercised.
+func TestTheWriterReplacesALinkRatherThanFollowingIt(t *testing.T) {
+	dir := t.TempDir()
+	outside := filepath.Join(dir, "outside.md")
+	if err := os.WriteFile(outside, []byte("victim\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "AGENTS.md")
+	if err := os.Symlink(outside, link); err != nil {
+		t.Skipf("this platform cannot create the link: %v", err)
+	}
+
+	if err := writeRulesFile(link, "new content\n"); err != nil {
+		t.Fatalf("writing through a link failed: %v", err)
+	}
+	if got := mustReadFile(t, outside); got != "victim\n" {
+		t.Errorf("the link was followed: the file outside was rewritten as %q", got)
+	}
+	if got := mustReadFile(t, link); got != "new content\n" {
+		t.Errorf("the link was not replaced: %q", got)
+	}
+	info, err := os.Lstat(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		t.Error("the destination is still a link, so the next write would follow it again")
+	}
+}
+
+// A file that grows past the ceiling between the stat and the read is still
+// bounded, because the read goes through the open handle with a limit.
+func TestAFileThatGrowsWhileReadingIsStillBounded(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "AGENTS.md")
+	if err := os.WriteFile(path, []byte("small\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// The ceiling is checked on the content actually read, not only on the
+	// stat, so a file that passed the first check and then grew is refused
+	// rather than read whole.
+	if _, exists, err := readRulesFile(path); err != nil || !exists {
+		t.Fatalf("a small file was refused: exists=%v err=%v", exists, err)
+	}
+	big := strings.Repeat("x", maxRulesFileBytes+10)
+	if err := os.WriteFile(path, []byte(big), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := readRulesFile(path); err == nil {
+		t.Error("a file past the ceiling was read")
+	}
+}
+
+// The limit on the open handle is what bounds a file that was small when it was
+// stat'ed and large by the time it was read. A test that only grows the file
+// between two calls never reaches the limit, because the stat refuses it first.
+//
+// The test therefore makes the file grow *between* the stat and the read, by
+// overriding the stat through a seam: readRulesFile takes the size it checked
+// from a function the test can replace, so the file can be small when the
+// ceiling is applied and large when it is read.
+func TestTheReadLimitBoundsAFileThatGrewAfterTheStat(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "AGENTS.md")
+	// Small when readRulesFile looks at it...
+	if err := os.WriteFile(path, []byte("small\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// ...and large by the time it is read. The seam grows the file inside the
+	// stat call, which is exactly the interleaving a concurrent writer produces.
+	restore := rulesStatHook
+	t.Cleanup(func() { rulesStatHook = restore })
+	rulesStatHook = func(p string) (os.FileInfo, error) {
+		info, err := os.Stat(p)
+		if err != nil {
+			return nil, err
+		}
+		if err := os.WriteFile(p, []byte(strings.Repeat("x", maxRulesFileBytes*2)), 0o644); err != nil {
+			return nil, err
+		}
+		// The size reported is the small one the ceiling was applied to.
+		return info, nil
+	}
+
+	if _, _, err := readRulesFile(path); err == nil {
+		t.Error("a file that grew past the ceiling after the stat was read whole")
+	}
+}
+
+// The panel's only endpoint that writes a file in a workspace leaves a record,
+// so the log can answer what changed a project's rules file.
+func TestInstallingRulesIsAudited(t *testing.T) {
+	h := newPanelHarness(t)
+	resp, _ := h.do(t, http.MethodPost, "/api/handoff/rules", map[string]string{"workspace_id": "proj"})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+
+	entries, err := h.store.ListAudit(context.Background(), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, e := range entries {
+		if e.Tool == "panel.handoff.rules" {
+			found = true
+			if e.WorkspaceID != "proj" {
+				t.Errorf("the record names workspace %q, want proj", e.WorkspaceID)
+			}
+			if e.Outcome != "executed" {
+				t.Errorf("outcome = %q, want executed", e.Outcome)
+			}
+			// The record carries the path, never the file's content.
+			if strings.Contains(e.ArgsSummary, "write_handoff") {
+				t.Errorf("the record carried the rule's text: %q", e.ArgsSummary)
+			}
+		}
+	}
+	if !found {
+		t.Error("installing the rule left no audit record")
+	}
+}
+
+// A `since` that does not parse is refused rather than dropped: ignoring it
+// answers a different question than the one the caller asked.
+func TestAnUnparseableSinceIsRefused(t *testing.T) {
+	h := newPanelHarness(t)
+	for _, bad := range []string{"yesterday", "-5", "0", "1e9"} {
+		status, _, _ := h.getResponse(t, "/api/audit/export?since="+bad)
+		if status != http.StatusBadRequest {
+			t.Errorf("since=%q gave status %d, want 400", bad, status)
+		}
+	}
+	// A real timestamp still works.
+	writeAudit(t, h, "path=x.txt", "read_file", "executed")
+	status, _, body := h.getResponse(t, "/api/audit/export?since=1")
+	if status != http.StatusOK {
+		t.Errorf("a valid since gave status %d, want 200", status)
+	}
+	if !strings.Contains(body, "read_file") {
+		t.Errorf("a valid since returned no records: %s", body)
+	}
 }

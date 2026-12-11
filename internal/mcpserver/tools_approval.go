@@ -107,8 +107,20 @@ func (s *Server) handleApprovalStatus(ctx context.Context, req *mcp.CallToolRequ
 		// Approved but never carried out: the turn that created it timed out
 		// before the owner decided. Carry it out now rather than reporting an
 		// approval that did nothing.
+		// The action ran and reported its own refusal — a save conflict, a note
+		// that appeared without overwrite, a patch that no longer applies. Its
+		// result says what went wrong and what to do next, so it is what the
+		// model gets. Replacing it with the generic error text loses the one
+		// thing the model needs to avoid calling the tool the same way again.
 		done, err := s.executeApproved(ctx, connID, *a)
 		switch {
+		case err != nil && done != nil:
+			out["status"] = store.ApprovalFailed
+			out["result"] = done
+			out["message"] = safeErrorText(err)
+			out["next_step"] = "The request was approved but the change was not made. " +
+				"Read the result for what went wrong, then decide whether to call the tool again " +
+				"with corrected arguments."
 		case err != nil:
 			out["status"] = store.ApprovalFailed
 			out["message"] = safeErrorText(err)

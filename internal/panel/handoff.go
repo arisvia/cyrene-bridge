@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 
+	"github.com/arisvia/cyrene-bridge/internal/store"
 	"github.com/arisvia/cyrene-bridge/internal/util"
 	"github.com/arisvia/cyrene-bridge/internal/workspace"
 )
@@ -89,22 +91,33 @@ func continuationPrompt(appName, workspaceID string) string {
 // append instructions of its own. Flattening to a space kept the injected
 // text; only the length cut happened to hide it.
 func oneLine(s string, n int) string {
-	if i := strings.IndexAny(s, "\r\n"); i >= 0 {
+	// U+0085, U+2028 and U+2029 are line breaks to a renderer and to a model
+	// reading the prompt, and none of them is CR or LF.
+	if i := strings.IndexAny(s, "\r\n\u0085\u2028\u2029"); i >= 0 {
 		s = s[:i]
 	}
 	var b strings.Builder
 	for _, r := range s {
-		if r == '\t' || r < 0x20 || r == 0x7f {
-			// Control characters are dropped; a tab would still be a word
-			// separator to a reader, which is harmless, but there is no
-			// reason for one in a name.
-			continue
+		switch {
+		case r == '\t' || r < 0x20 || r == 0x7f:
+			// Control characters, including the tab.
+		case r == 0x0085 || r == 0x2028 || r == 0x2029:
+			// Line separators that are not CR or LF.
+		case r >= 0x200B && r <= 0x200F, r == 0xFEFF, r >= 0x202A && r <= 0x202E:
+			// Zero-width and bidirectional controls: a name has no use for
+			// characters that are not there.
+		case r == '@':
+			// Dropped so a registered name cannot manufacture a second mention
+			// in the prompt the owner pastes.
+		default:
+			b.WriteRune(r)
 		}
-		b.WriteRune(r)
 	}
 	out := strings.TrimSpace(b.String())
 	if len(out) > n {
-		out = strings.TrimSpace(out[:n])
+		// On a character boundary: a name cut mid-character is invalid UTF-8,
+		// and the panel would render it as a replacement character.
+		out = strings.TrimSpace(util.TruncateUTF8(out, n))
 	}
 	return out
 }
@@ -131,7 +144,12 @@ func (p *Server) handleHandoffPrompt(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	appName := p.appNameFor(r.Context(), strings.TrimSpace(q.Get("connection_id")))
+	connID := strings.TrimSpace(q.Get("connection_id"))
+	if len(connID) > maxFilterValue {
+		fail(w, http.StatusBadRequest, "bad_request", "connection_id is too long")
+		return
+	}
+	appName := p.appNameFor(r.Context(), connID)
 	util.WriteJSON(w, http.StatusOK, map[string]any{
 		"workspace_id": wsID,
 		"app_name":     oneLine(appName, maxAppNameBytes),
@@ -222,6 +240,15 @@ func (p *Server) handleInstallHandoffRules(w http.ResponseWriter, r *http.Reques
 		fail(w, http.StatusInternalServerError, "unwritable", err.Error())
 		return
 	}
+	// This is the panel's only endpoint that writes a file in a workspace, so
+	// it leaves the same record every other change does. Without it the log
+	// cannot answer "what changed this project's rules file".
+	_ = p.store.Audit(r.Context(), store.AuditEntry{
+		WorkspaceID: wsID,
+		Tool:        "panel.handoff.rules",
+		ArgsSummary: "path=" + handoffRulesFile,
+		Outcome:     "executed",
+	})
 	p.events.Publish("workspace", map[string]string{"id": wsID, "path": ws.Path})
 	util.WriteJSON(w, http.StatusOK, map[string]any{
 		"workspace_id": wsID, "path": handoffRulesFile,
@@ -235,8 +262,14 @@ func (p *Server) handleInstallHandoffRules(w http.ResponseWriter, r *http.Reques
 // An existing file goes through the guard, which follows symbolic links and
 // junctions: a link named AGENTS.md pointing outside the workspace would
 // otherwise turn this endpoint into a way to append to any file the bridge's
-// user can write. A file that does not exist yet has nothing to resolve, so
-// the resolved root is joined with the fixed name.
+// user can write.
+//
+// The "does not exist" branch needs the same care, because the guard reports a
+// **dangling** link as not found: resolving the path fails, and the fallback
+// then joins the root with the fixed name — which is the link itself, not
+// whatever it points at. A write through that path follows the link and creates
+// the target, outside the workspace. So the fallback looks at the link with
+// Lstat and refuses any symbolic link, dangling or not.
 func (p *Server) resolveRulesPath(wsPath string) (string, error) {
 	g, err := workspace.New(wsPath, p.cfg.DataDir)
 	if err != nil {
@@ -248,6 +281,12 @@ func (p *Server) resolveRulesPath(wsPath string) (string, error) {
 			return "", err
 		}
 		abs = filepath.Join(g.Root(), handoffRulesFile)
+		// Lstat, not Stat: Stat follows the link and reports the target, which
+		// for a dangling one is "does not exist" — exactly the case that has to
+		// be refused rather than written through.
+		if info, lerr := os.Lstat(abs); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
+			return "", errors.New("AGENTS.md is a symbolic link, so writing it could leave the workspace")
+		}
 		if err := g.IsProtected(abs); err != nil {
 			return "", err
 		}
@@ -257,13 +296,25 @@ func (p *Server) resolveRulesPath(wsPath string) (string, error) {
 
 // readRulesFile loads an existing rules file, refusing one too large to
 // rewrite safely.
+//
+// Existence is decided with Lstat, so a dangling link is reported as a link
+// rather than as an absent file the caller may create.
+//
+// rulesStatHook is the stat the size check uses. It exists so a test can put a
+// concurrent writer between the ceiling check and the read — the window the
+// limit on the open handle exists to cover. Production never replaces it.
+var rulesStatHook = os.Lstat
+
 func readRulesFile(path string) (content string, exists bool, err error) {
-	info, err := os.Stat(path)
+	info, err := rulesStatHook(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return "", false, nil
 		}
 		return "", false, fmt.Errorf("the rules file could not be read: %w", err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return "", false, errors.New("AGENTS.md is a symbolic link; add the section by hand")
 	}
 	if !info.Mode().IsRegular() {
 		return "", false, errors.New("the rules file is not a regular file")
@@ -272,21 +323,58 @@ func readRulesFile(path string) (content string, exists bool, err error) {
 		return "", false, fmt.Errorf("the rules file is %d bytes; add the section by hand rather than "+
 			"having the panel rewrite a file this large", info.Size())
 	}
-	data, err := os.ReadFile(path)
+	// The size is re-checked on the open handle, so a file that grew between
+	// the Lstat and the read cannot pull more than the ceiling into memory.
+	f, err := os.Open(path)
 	if err != nil {
 		return "", false, fmt.Errorf("the rules file could not be read: %w", err)
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxRulesFileBytes+1))
+	if err != nil {
+		return "", false, fmt.Errorf("the rules file could not be read: %w", err)
+	}
+	if len(data) > maxRulesFileBytes {
+		return "", false, fmt.Errorf("the rules file grew past %d bytes while it was being read; "+
+			"add the section by hand", maxRulesFileBytes)
 	}
 	return string(data), true, nil
 }
 
-// writeRulesFile writes the file whole.
+// writeRulesFile writes the file whole, through a temporary file and a rename.
 //
-// Unlike the tool layer's write path it does not go through a temporary file
-// and a rename: this endpoint runs in the panel, where the file is the owner's
-// own and a partially written rules file is recoverable from version control.
+// A direct os.WriteFile truncates before it writes, so a failure partway — a
+// full disk, a partial write — leaves the project's existing AGENTS.md empty
+// while the endpoint reports an error. The rename is atomic, so the file is
+// either the old one or the new one.
+//
+// It also replaces a symbolic link rather than following it, which is the
+// second half of why a dangling AGENTS.md cannot be written through.
 func writeRulesFile(path, content string) error {
-	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".cyrene-bridge-rules-*")
+	if err != nil {
 		return fmt.Errorf("the rules file could not be written: %w", err)
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+
+	if _, err := tmp.WriteString(content); err != nil {
+		tmp.Close()
+		return fmt.Errorf("the rules file could not be written: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return fmt.Errorf("the rules file could not be flushed: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("the rules file could not be closed: %w", err)
+	}
+	if err := os.Chmod(tmpName, 0o644); err != nil {
+		return fmt.Errorf("the rules file could not be prepared: %w", err)
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return fmt.Errorf("the rules file could not be replaced: %w", err)
 	}
 	return nil
 }

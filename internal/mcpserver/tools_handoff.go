@@ -12,6 +12,7 @@ import (
 
 	"github.com/arisvia/cyrene-bridge/internal/policy"
 	"github.com/arisvia/cyrene-bridge/internal/store"
+	"github.com/arisvia/cyrene-bridge/internal/util"
 	"github.com/arisvia/cyrene-bridge/internal/workspace"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -80,12 +81,11 @@ const handoffTemplate = `# Handoff
 // executed write is the one the card showed.
 type handoffPayload struct {
 	Content string `json:"content"`
-	// Expected and ExpectedSet are the same pair write_file carries: a note
-	// that changed on disk between the card and the decision is refused
-	// rather than overwritten.
-	Expected    *fileState `json:"expected,omitempty"`
-	ExpectedSet bool       `json:"expected_set"`
-	Overwrite   bool       `json:"overwrite"`
+	// Expected is the state read_handoff reported, so a note that changed on
+	// disk between the card and the decision is refused rather than
+	// overwritten. A nil pointer means the caller supplied none.
+	Expected  *fileState `json:"expected,omitempty"`
+	Overwrite bool       `json:"overwrite"`
 }
 
 type writeHandoffInput struct {
@@ -116,19 +116,100 @@ func (s *Server) registerHandoffTools() {
 // The "Updated" line is written by the tool rather than by the model, so the
 // timestamp is the real one and the note cannot claim a freshness it does not
 // have.
+//
+// A note that already carries the heading has that **section** replaced: from
+// the heading to the next `## ` heading, or to the end of the file. Everything
+// else is kept.
+//
+// It must not be "everything before the heading" plus a fresh heading. That
+// reads as correct at a glance and destroys the note: a model that puts
+// "## Updated" first — which the section check permits, because Updated is not
+// one of the six required sections — would get a file containing nothing but
+// the Updated line, and the tool would report it as written. Measured: a
+// 123-byte note with all six sections and Updated first rendered to 47 bytes
+// and two lines.
 func renderHandoff(content, source string) string {
 	content = strings.TrimRight(content, "\r\n \t") + "\n"
 	label := sanitiseHandoffSource(source)
-	// A note that already carries the heading is replaced below it rather than
-	// given a second one, so the file keeps exactly one "## Updated".
-	if idx := indexHeading(content, "Updated"); idx >= 0 {
-		return content[:idx] + handoffUpdatedLine(label) + "\n"
-	}
-	return content + "\n" + handoffUpdatedLine(label) + "\n"
+	kept := stripUpdatedSections(content)
+	return strings.TrimRight(kept, "\r\n \t") + "\n\n" + handoffUpdatedLine(label) + "\n"
 }
 
 func handoffUpdatedLine(label string) string {
 	return "## Updated\n" + time.Now().Format(time.RFC3339) + " by " + label
+}
+
+// stripUpdatedSections removes every "## Updated" section from the note,
+// leaving the rest untouched.
+//
+// A section runs from its heading to the next heading at any level, or to the
+// end of the file — a "### Files" under "## Updated" belongs to the Updated
+// section. Every one is removed, not just the first: a note with two leaves
+// two headings behind, and the next session reads whichever it finds first.
+//
+// Only headings outside a fenced code block count, for the same reason the
+// section check ignores one inside a fence: an example is not a section.
+func stripUpdatedSections(content string) string {
+	lines := strings.Split(content, "\n")
+	fence := fenceState{}
+	dropping := false
+	var kept []string
+	for _, line := range lines {
+		inFence := fence.consume(line)
+		if !inFence {
+			trimmed := strings.TrimRight(line, " \t\r")
+			if strings.HasPrefix(trimmed, "#") {
+				name := strings.TrimSpace(strings.TrimLeft(trimmed, "#"))
+				// A new heading ends whichever section was being dropped.
+				dropping = strings.HasPrefix(trimmed, "## ") && strings.EqualFold(name, "Updated")
+			}
+		}
+		if !dropping {
+			kept = append(kept, line)
+		}
+	}
+	return strings.Join(kept, "\n")
+}
+
+// fenceState tracks an open Markdown code fence.
+//
+// CommonMark closes a fence with the **same character** and a length at least
+// as long as the opening run. A single boolean that flips on any ``` or ~~~
+// is not that: a tilde line inside a backtick fence would "close" it, and the
+// `## Files` after it would then be read as a real heading. Measured: four
+// such combinations let a note with no Files section at all pass the check.
+type fenceState struct {
+	open   bool
+	marker byte
+	length int
+}
+
+// consume reports whether the line is part of a fence, opening or closing it.
+func (f *fenceState) consume(line string) bool {
+	trimmed := strings.TrimLeft(line, " \t")
+	var marker byte
+	switch {
+	case strings.HasPrefix(trimmed, "```"):
+		marker = '`'
+	case strings.HasPrefix(trimmed, "~~~"):
+		marker = '~'
+	default:
+		return f.open
+	}
+	n := 0
+	for n < len(trimmed) && trimmed[n] == marker {
+		n++
+	}
+	if !f.open {
+		f.open, f.marker, f.length = true, marker, n
+		return true
+	}
+	// Only a run of the same character, at least as long as the opening one,
+	// closes the fence. Anything else is code inside it.
+	if marker == f.marker && n >= f.length {
+		f.open, f.marker, f.length = false, 0, 0
+	}
+	return true
 }
 
 // indexHeading returns the offset where "## <name>" starts, or -1. A heading
@@ -142,19 +223,16 @@ func handoffUpdatedLine(label string) string {
 // replacing from there would truncate the note.
 func indexHeading(content, name string) int {
 	offset := 0
-	inFence := false
+	fence := fenceState{}
 	for _, line := range strings.Split(content, "\n") {
-		if fence := strings.TrimLeft(line, " \t"); strings.HasPrefix(fence, "```") || strings.HasPrefix(fence, "~~~") {
-			inFence = !inFence
+		if fence.consume(line) {
 			offset += len(line) + 1
 			continue
 		}
-		if !inFence {
-			trimmed := strings.TrimRight(line, " \t\r")
-			if strings.HasPrefix(trimmed, "## ") &&
-				strings.EqualFold(strings.TrimSpace(strings.TrimPrefix(trimmed, "## ")), name) {
-				return offset
-			}
+		trimmed := strings.TrimRight(line, " \t\r")
+		if strings.HasPrefix(trimmed, "## ") &&
+			strings.EqualFold(strings.TrimSpace(strings.TrimPrefix(trimmed, "## ")), name) {
+			return offset
 		}
 		offset += len(line) + 1
 	}
@@ -171,7 +249,9 @@ func indexHeading(content, name string) int {
 // start a heading or a list, so what survives can only ever read as a name.
 func sanitiseHandoffSource(source string) string {
 	// Everything after the first line break is discarded rather than joined.
-	if i := strings.IndexAny(source, "\r\n"); i >= 0 {
+	// U+0085, U+2028 and U+2029 are line breaks to a renderer and to a model
+	// reading the file, and none of them is CR or LF.
+	if i := strings.IndexAny(source, "\r\n\u0085\u2028\u2029"); i >= 0 {
 		source = source[:i]
 	}
 	var b strings.Builder
@@ -181,6 +261,11 @@ func sanitiseHandoffSource(source string) string {
 			// Dropped rather than escaped: the line is a label, not prose.
 		case r < 0x20 || r == 0x7f:
 			// Control characters, including the tab.
+		case r == 0x0085 || r == 0x2028 || r == 0x2029:
+			// Line separators that are not CR or LF.
+		case r >= 0x200B && r <= 0x200F, r == 0xFEFF, r >= 0x202A && r <= 0x202E:
+			// Zero-width and bidirectional controls: invisible characters have
+			// no place in a label.
 		default:
 			b.WriteRune(r)
 		}
@@ -190,7 +275,11 @@ func sanitiseHandoffSource(source string) string {
 		return "bridge"
 	}
 	if len(label) > handoffSourceMax {
-		label = strings.TrimSpace(label[:handoffSourceMax])
+		// On a character boundary. A label cut mid-character leaves invalid
+		// UTF-8 in handoff.md, and the next read_handoff treats a file with
+		// invalid bytes as binary and refuses it — the bridge would have made
+		// its own handoff note unreadable.
+		label = strings.TrimSpace(util.TruncateUTF8(label, handoffSourceMax))
 	}
 	if label == "" {
 		return "bridge"
@@ -248,9 +337,13 @@ func (s *Server) handleWriteHandoff(ctx context.Context, req *mcp.CallToolReques
 		return toolError(tool, err), nil, nil
 	}
 	if plan.Conflict {
+		// Every call is audited, refused ones included (docs/DATA.md §4): a
+		// refusal that leaves no row is a call the log cannot account for.
+		s.audit(ctx, connID, in.Project, tool, "path="+handoffPath, "rejected")
 		return saveConflict(tool, handoffPath, plan), nil, nil
 	}
 	if !plan.Created && !in.Overwrite {
+		s.audit(ctx, connID, in.Project, tool, "path="+handoffPath, "rejected")
 		return jsonResult(map[string]any{
 			"status": "exists", "tool": tool, "path": handoffPath,
 			"message": "this project already has a handoff note and overwrite was not set",
@@ -270,10 +363,9 @@ func (s *Server) handleWriteHandoff(ctx context.Context, req *mcp.CallToolReques
 	}
 
 	payload := handoffPayload{
-		Content:     rendered,
-		Expected:    in.ExpectedState,
-		ExpectedSet: in.ExpectedState != nil,
-		Overwrite:   in.Overwrite,
+		Content:   rendered,
+		Expected:  in.ExpectedState,
+		Overwrite: in.Overwrite,
 	}
 	res, err := s.requestApproval(ctx, connID, in.Project, g, approvalRequest{
 		Action:  tool,
@@ -383,11 +475,36 @@ func buildHandoffPlan(g *workspace.Guard, content string, expected *fileState) (
 // exist, and the note is the thing that does not exist yet, so a full Resolve
 // reports ErrNotFound for a file this function is about to create.
 func resolveHandoffForCreate(g *workspace.Guard) (string, error) {
+	// The directory is created here so the guard can resolve the path, and
+	// removed again if nothing is written. Planning happens before the owner
+	// decides, so creating it and leaving it would mean a refused card leaves
+	// an empty .agents behind — which workspace_status reports as the presence
+	// of agent rules, so the model would look for a handoff note that is not
+	// there.
 	dir := filepath.Join(g.Root(), filepath.FromSlash(filepath.Dir(handoffPath)))
+	created := false
+	if _, err := os.Stat(dir); os.IsNotExist(err) {
+		created = true
+	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", fmt.Errorf("the .agents directory could not be created: %w", err)
 	}
-	return resolveForCreate(g, handoffPath)
+	abs, err := resolveForCreate(g, handoffPath)
+	if err != nil {
+		if created {
+			// Only a directory this call made is removed, and only while it is
+			// still empty: a concurrent writer's file must not be taken with it.
+			_ = os.Remove(dir)
+		}
+		return "", err
+	}
+	if created {
+		// The note does not exist yet, so the directory this call made is still
+		// empty. Removing it leaves the workspace as it was; applyHandoffWrite
+		// creates it again when the owner approves.
+		_ = os.Remove(dir)
+	}
+	return abs, nil
 }
 
 // applyHandoffWrite writes the note, creating its directory if a concurrent

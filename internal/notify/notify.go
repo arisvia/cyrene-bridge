@@ -83,10 +83,19 @@ func New(enabled bool) *Notifier {
 	}
 }
 
+// setAppNameOnce names the application for the desktop session.
+//
+// beeep.AppName is a package-level variable, and showDesktop runs on a
+// goroutine of its own with a five-second bound, so a wedged notification
+// service can leave two calls overlapping — two concurrent writes to one
+// variable. Writing it once at startup removes the write from the path
+// entirely.
+var setAppNameOnce = sync.OnceFunc(func() { beeep.AppName = appName })
+
 // showDesktop is the real notification path, isolated so a test can replace it
 // without touching the operating system.
 func showDesktop(title, body string) error {
-	beeep.AppName = appName
+	setAppNameOnce()
 	return beeep.Notify(title, body, "")
 }
 
@@ -171,17 +180,28 @@ type timeoutError struct{}
 
 func (timeoutError) Error() string { return "the notification service did not answer in time" }
 
-// bound shortens s to at most n bytes without splitting a UTF-8 sequence.
+// bound shortens s to at most n bytes, ellipsis included, without splitting a
+// UTF-8 sequence.
+//
+// The ellipsis is counted inside n. The earlier version appended it after
+// cutting to n, so a caller that checked the result against n saw n+3 bytes.
 func bound(s string, n int) string {
 	s = strings.TrimSpace(s)
+	const ellipsis = "…"
 	if len(s) <= n {
 		return s
 	}
-	cut := n
+	// Room for the ellipsis, measured in bytes rather than runes because the
+	// ceiling is a byte count.
+	limit := n - len(ellipsis)
+	if limit <= 0 {
+		return ""
+	}
+	cut := limit
 	for cut > 0 && (s[cut]&0xC0) == 0x80 {
 		cut--
 	}
-	return strings.TrimSpace(s[:cut]) + "…"
+	return strings.TrimSpace(s[:cut]) + ellipsis
 }
 
 // itoa avoids importing strconv for three digits.

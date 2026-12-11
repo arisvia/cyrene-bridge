@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/arisvia/cyrene-bridge/internal/store"
+	"github.com/arisvia/cyrene-bridge/internal/util"
 )
 
 // The audit export writes the activity log as CSV, so the owner can keep a
@@ -52,10 +53,19 @@ func (p *Server) handleAuditExport(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	// One row more than the export returns, so "there was more" is known rather
+	// than guessed. With exactly maxExportRows rows a query cannot say whether
+	// a 5001st exists, and marking that export truncated would tell the owner
+	// to go looking for records that are not there.
+	f.Limit = maxExportRows + 1
 	entries, err := p.store.ListAuditFiltered(r.Context(), f)
 	if err != nil {
 		fail(w, http.StatusInternalServerError, "unavailable", "audit log unreadable")
 		return
+	}
+	truncated := len(entries) > maxExportRows
+	if truncated {
+		entries = entries[:maxExportRows]
 	}
 
 	// The headers are set before the first write, because a failure partway
@@ -69,7 +79,7 @@ func (p *Server) handleAuditExport(w http.ResponseWriter, r *http.Request) {
 	// The entries are already in hand, so whether the export is complete is
 	// known before the first byte is written. A bounded export that does not
 	// say it was bounded is a short record presented as the whole one.
-	if len(entries) >= maxExportRows {
+	if truncated {
 		w.Header().Set("X-Cyrene-Bridge-Truncated", "true")
 	}
 
@@ -99,8 +109,7 @@ func auditRow(e store.AuditEntry) []string {
 		exit = strconv.Itoa(*e.ExitCode)
 	}
 	return []string{
-		// The timestamp is formatted here, so it is always a digit and needs
-		// no treatment; the rest are free text.
+		// The timestamp is formatted here, so it always starts with a digit.
 		time.Unix(e.At, 0).UTC().Format(time.RFC3339),
 		csvCell(e.ConnectionID),
 		csvCell(e.WorkspaceID),
@@ -110,8 +119,13 @@ func auditRow(e store.AuditEntry) []string {
 		csvCell(e.ArgsSummary),
 		csvCell(e.Outcome),
 		csvCell(e.ApprovalID),
-		strconv.FormatInt(e.DurationMS, 10),
-		exit,
+		// The two numbers go through csvCell too. A negative duration or exit
+		// code formats to a string starting with "-", which is one of the
+		// characters a spreadsheet reads as a formula. Nothing writes a negative
+		// value today, so the path is unreachable — but a column that skips the
+		// guard is a column a later change can quietly bypass it through.
+		csvCell(strconv.FormatInt(e.DurationMS, 10)),
+		csvCell(exit),
 	}
 }
 
@@ -138,7 +152,9 @@ func auditRow(e store.AuditEntry) []string {
 // owner opens the file.
 func csvCell(s string) string {
 	if len(s) > maxExportCellBytes {
-		s = s[:maxExportCellBytes]
+		// On a character boundary: a cell cut mid-character is invalid UTF-8,
+		// which a spreadsheet shows as mojibake.
+		s = util.TruncateUTF8(s, maxExportCellBytes)
 	}
 	if s == "" {
 		return s
@@ -175,9 +191,15 @@ func (p *Server) auditFilter(w http.ResponseWriter, r *http.Request, limit int) 
 		}
 	}
 	if s := strings.TrimSpace(q.Get("since")); s != "" {
-		if n, err := strconv.ParseInt(s, 10, 64); err == nil && n > 0 {
-			f.Since = n
+		n, err := strconv.ParseInt(s, 10, 64)
+		// A value that does not parse is refused rather than dropped. Ignoring
+		// it returns the whole unfiltered log to a caller who asked for a
+		// slice, which is a different answer than the one they asked for.
+		if err != nil || n <= 0 {
+			fail(w, http.StatusBadRequest, "bad_filter", "since must be a positive unix timestamp")
+			return f, false
 		}
+		f.Since = n
 	}
 	return f, true
 }

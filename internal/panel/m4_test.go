@@ -3,6 +3,7 @@ package panel
 import (
 	"context"
 	"net/http"
+	"sync"
 	"testing"
 
 	"github.com/arisvia/cyrene-bridge/internal/store"
@@ -460,5 +461,71 @@ func TestAProxiedRequestIsTreatedAsPublic(t *testing.T) {
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Errorf("status = %d, want 401", resp.StatusCode)
+	}
+}
+
+// ---------------------------------------------------------------- job control
+
+// fakeJobControl records what the panel asked the tool layer to do.
+type fakeJobControl struct {
+	mu       sync.Mutex
+	stopped  []string
+	forgot   []string
+	stopJobs int
+}
+
+func (f *fakeJobControl) StopJob(id, reason string) error { return nil }
+
+func (f *fakeJobControl) StopJobsForConnection(connectionID, reason string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.stopped = append(f.stopped, connectionID)
+	return f.stopJobs
+}
+
+func (f *fakeJobControl) StopJobsForWorkspace(connectionID, workspaceID, reason string) int {
+	return 0
+}
+
+func (f *fakeJobControl) JobLogTail(id string, tailBytes int64) (string, string, int64, int64, error) {
+	return "", "", 0, 0, nil
+}
+
+func (f *fakeJobControl) ForgetConnection(connectionID string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.forgot = append(f.forgot, connectionID)
+}
+
+func (f *fakeJobControl) forgotten() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.forgot...)
+}
+
+// Revoking a connection has to clear everything the tool layer remembers about
+// it, including the loop guard's count.
+//
+// The count could not be inherited in practice — a connection id comes from a
+// random refresh token, so a later pairing gets a new one — but the guard is
+// the only per-connection state revocation does not otherwise clear, and an
+// entry that outlives its identity is state held for nobody. The correctness
+// review found `forget` had no caller in production code at all: its only test
+// called the function directly, which is the same blind spot M4's review
+// recorded for four other guards.
+func TestRevokingAConnectionForgetsItsLoopState(t *testing.T) {
+	h := newPanelHarness(t)
+	ctl := &fakeJobControl{}
+	h.srv.SetJobControl(ctl)
+
+	resp, _ := h.do(t, http.MethodPost, "/api/connections/revoke", map[string]string{
+		"connection_id": "conn1",
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	got := ctl.forgotten()
+	if len(got) != 1 || got[0] != "conn1" {
+		t.Errorf("forgotten = %v, want [conn1]", got)
 	}
 }

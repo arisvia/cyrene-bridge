@@ -200,7 +200,7 @@ CREATE TABLE IF NOT EXISTS audit (
     permission_key TEXT,
     risk          TEXT,
     args_summary  TEXT NOT NULL,
-    outcome       TEXT NOT NULL,          -- executed / denied / pending / error / loop_detected
+    outcome       TEXT NOT NULL,          -- executed / denied / pending / error / rejected / loop_detected
     approval_id   TEXT,
     duration_ms   INTEGER,
     exit_code     INTEGER
@@ -234,8 +234,10 @@ CREATE TABLE IF NOT EXISTS trash (
 `GET /api/audit/export` 按与面板相同的筛选条件导出 CSV（`time, connection_id, workspace_id, tool,
 permission_key, risk, args_summary, outcome, approval_id, duration_ms, exit_code`）。
 
-- **单次上限 5000 行**，达到上限时响应头 `X-Cyrene-Bridge-Truncated: true`。store 层的硬上限是
+- **单次上限 5000 行**。查询多取一行，只有真的还有第 5001 行时才设响应头
+  `X-Cyrene-Bridge-Truncated: true`——恰好 5000 行的完整日志不会被标成截断。store 层的硬上限是
   10000（`store.MaxAuditLimit`），故意高于导出上限，这样两层各自的上限都单独可测。
+- `since` 必须是正整数时间戳；无法解析的值返回 400，而不是静默忽略后返回未过滤的全量日志。
 - **公式注入**：以 `=`、`+`、`-`、`@` 开头的单元格会被电子表格当成公式执行，而审计里的工作区名、
   路径、摘要都是模型或主人写的。判断看**第一个非空白字符**（Excel 会先 trim），前缀加单引号而不是
   制表符——制表符本身是空白，会被先 trim 的读取器剥掉。

@@ -217,30 +217,88 @@ M5 的实现（交接说明、循环守卫、系统通知、审计导出、面�
 
 ## 变异测试
 
-每条关键机制都做了"移除后必须有测试失败"的验证。M5 共 27 个变异体，全部被抓到：
+每条关键机制都做了"移除后必须有测试失败"的验证。
 
-| 机制 | 变异体 | 抓住它的测试 |
-|---|---|---|
-| 交接小节校验 | 跳过校验 / 围栏内标题算数 | `TestANoteMissingASectionIsRefused`、`TestAHeadingInsideTextDoesNotCount` |
-| 交接标签 | 只删换行不截断 | `TestTheSourceLabelCannotInjectHeadings` |
-| 交接审批卡 | 提供 `allow_all` | `TestWriteHandoffDoesNotOfferAllowAll` |
-| 交接审计 | 摘要带上笔记正文 | `TestTheAuditLogDoesNotCarryTheNote` |
-| 交接覆盖保护 | 已有笔记不需要 `overwrite` | `TestReplacingANoteNeedsOverwrite` |
-| 循环守卫 | 移除轮询豁免 / 先执行后判 / 按原始字节算指纹 / 跨连接共享计数 / 移除时间窗口 / 存参数原文 / 审计带参数 / 拒绝不是错误结果 | `loopguard_test.go` 全部 |
-| 系统通知 | 移除限速 / 抑制计数不上报 / 计数无界 / 失败即 panic / 无超时 / 禁用仍通知 | `notify_test.go` 全部 |
-| 审计导出 | 只查首字节 / 不处理公式 / 绕过 `csvCell` / 面板上限移除 / store 上限移除 / 不设截断标记 / 脱离会话 | `export_test.go` 全部 |
-| 面板交接 | 压平换行 / 提示词不提 `read_handoff` / 覆盖已有内容 / 不检测标记 / 绕过路径守卫 / 脱离会话 | `handoff_test.go` 全部 |
+**实现时自测的 27 个变异体全部被抓到**——但独立审查自己跑了 52 个变异体，发现其中 **13 个存活**，
+说明自测的变异体没有覆盖到全部机制。`docs/REVIEW.md` 当时写的"27 个全部被抓到"与审查的实测不符；
+下面是修正后的状态。
 
-**两个变异体无效而非存活**，两者都值得记下来：
+### 审查发现的 13 个存活变异体
+
+| # | 变异体 | 为什么存活 | 修复 |
+|---|---|---|---|
+| M3 | `indexHeading` 只认 ``` 、忘掉 `~~~` | 没有任何测试覆盖 `~~~` 围栏 | C-2 的 CommonMark 围栏跟踪 + `TestAFenceIsOnlyClosedByItsOwnMarker` |
+| M7 | 交接审计 `executed` 改成 `pending` | 测试从不检查 `outcome` | 断言 `e.Outcome == "executed"` |
+| M9 / M9b | `handoffSourceMax` 24→48 / 51 | 断言阈值 80 与常量 24 之间有 48 字节无人区 | 阈值改用**字面值** 24（用常量算阈值，改常量时阈值跟着变） |
+| M11 | 标签在 `" by "` 后追加无界尾巴 | 断言体被 `" by "` 过滤条件挡住，永不执行 | 改为直接量 `## Updated` 下一行 |
+| M12c | 参数存进 `[512]byte` 数组 | 反射遍历漏了 `reflect.Array`；`loopEntry` 本来就有一个数组字段 | 遍历补 `case reflect.Array` + `TestTheWalkReachesAnArrayField` |
+| M13 | 移除空闲剪枝 | 测试靠"填满表"触发剪枝，量的是表大小 | 导出 `Prune()`，测试直接调 |
+| M14 / M15 | 淘汰最新而非最旧 / 清空全表 | 断言的"最新连接"在结构上不可能被淘汰（它在淘汰之后才写入） | 改为断言 LRU 语义：最旧条目被淘汰、更新的都还在 |
+| M17 / M23 | 通知 body 塞进 23 / 130 字节的请求细节 | 断言只有两个子串加一个 title+body 的长度上限，body 上限内塞得下 | 断言 body 与**字面常量**逐字节相等（与 `waitingBody()` 比较会随实现一起变） |
+| M29 | 交换 `connection_id` 与 `workspace_id` 列 | 测试把行拼成字符串找子串，两列都是"在行里就行" | 改为按列名取值逐列比对 |
+| M33 / M34 | 移除 appName / workspaceID 长度上限 | 断言阈值 2000，实际输出 453，两个上限都翻四倍才越界 | 阈值由常量推出（`overhead + maxAppNameBytes + maxFilterValue`） |
+| M39 | **执行路径**丢弃 `overwrite` 检查 | `TestReplacingANoteNeedsOverwrite` 只覆盖 handler 的 allow 直通路径 | `TestTheExecutionPathAlsoHonoursOverwrite` |
+| M46 | 重复时不刷新 `lastSeen` | 现有用例用 1 秒或 `loopWindow+1s` 间隔，测不到"间隔小于窗口但累计超过窗口" | `TestRepeatsInsideTheWindowStillCount` 增加 `loopWindow/2` 间隔一档 |
+
+### 两个变异体无效而非存活
 
 - "守卫在 handler 之后才判"：变异体本身编译失败（`mcp.Result` 不能丢弃），不是测试盲区。
-- "存参数原文"：第一版测试用 `json.Marshal(e)` 检查，但**未导出字段不序列化**，测试是空的。
-  改用反射遍历所有字段（含未导出）后抓住。测试本身也改成走真实中间件而非直接调 `observe`——
-  否则只在中间件路径上填充的字段会保持 nil。
+- "移除 `LimitReader`"：`readRulesFile` 读后仍会检查长度，行为不变，只是峰值内存从 1 MiB 变成
+  2 MiB——**等价变异体**，单测无法观测。记入文档而非硬造测试。
+- 审查的 M46（窗口锚点）在我的实现上等价：`loopWindow/2` 恰好不超窗口，第三次仍被拒。
 
-## 审查发现
+## 审查发现（两轮独立审查）
 
-见本节末尾"独立审查"小节（交付前补）。
+### 正确性审查（52 个变异体 + 12 个探针，全部实测）
+
+| # | 级别 | 问题 | 修复 |
+|---|---|---|---|
+| C-1 | Critical | **`renderHandoff` 静默丢弃整份笔记**：`indexHeading` 返回首次出现的偏移，`content[:idx]` 丢掉标题之后的一切。`## Updated` 打头的笔记通过六节校验（Updated 不在六节里），然后被写成 47 字节、2 行，工具报 `status: written` | 改为按**整节**替换（到下一个标题为止），且替换全部 Updated 小节；`TestEveryAcceptedNoteKeepsItsSections` 覆盖首/中/末/围栏内/小写/两个六种布局 |
+| C-2 | Critical | **`indexHeading` 的围栏跟踪可被翻转**：单个布尔，``` 与 `~~~` 共用，不区分字符与长度。四种组合让"唯一的 `## Files` 在代码块里"通过校验 | `fenceState` 按 CommonMark 记录开围栏字符与长度，只在同字符且长度 ≥ 时关闭 |
+| C-3 | Critical | **`loopGuard.forget` 从未被调用**：全仓唯一调用点在测试里 | `JobControl` 加 `ForgetConnection`，`handleRevokeConnection` 调用；`TestRevokingAConnectionForgetsItsLoopState` |
+| H-1 | High | `TestTheGuardStoresNoArguments` 的反射遍历漏掉 `reflect.Array` | 补 `case reflect.Array` + 独立测试 |
+| H-2 | High | `TestIdleEntriesArePruned` 对"完全移除剪枝"恒真 | 导出 `Prune()` 直接调 |
+| H-3 | High | `TestTheGuardTableIsBounded` 的"最新连接未被淘汰"恒真 | 改为断言 LRU 语义 |
+| H-4 | High | `TestTheNotificationCarriesNoDetail` 对"body 塞进请求细节"不失败 | 断言 body 与字面常量逐字节相等；recorder 拆出 titles/bodies |
+| H-5 | High | 面板测试对 store 层上限零覆盖（单向可测） | 记录为设计取舍；store 自己的测试覆盖其钳制 |
+| H-6 | High | 导出把 `duration_ms` / `exit_code` 绕过 `csvCell`，负数会以 `-` 开头 | 两列也过 `csvCell` + `TestTheNumericColumnsAreGuardedToo` |
+| H-7 | High | 截断头 off-by-one：恰好 5000 行的**完整**导出被标记为截断 | 多取一行，`len > maxExportRows` 才标记；边界用例 |
+| M-1…M-10 | Medium | 测试阈值与实现脱钩、三处按字节截断切断 UTF-8、被拒绝的写入不写审计、拒绝后留空 `.agents` 目录、`beeep.AppName` 全局写竞争、列下标硬编码等 | 全部修复，见下方"修复清单" |
+
+### 安全审查（全部为代码推断——审查环境无 shell，无法实测）
+
+| # | 级别 | 问题 | 修复 |
+|---|---|---|---|
+| H-1 | High | **悬空符号链接可让 `/api/handoff/rules` 在工作区外创建文件**：守卫把断链报成 `ErrNotFound`，回退分支拼的是链接本身，`os.WriteFile` 跟随它 | `resolveRulesPath` 的回退分支用 `Lstat` 拒绝任何符号链接；`readRulesFile` 改用 `Lstat`；写入改临时文件 + `rename`（替换链接而非跟随）——三道防线，单独移除任一道都不够 |
+| M-1 | Medium | `renderHandoff` 丢内容（与正确性 C-1 同一问题，两路审查独立发现） | 同 C-1 |
+| M-2 | Medium | `writeRulesFile` 用 `os.WriteFile` 直写：先截断再写，中途失败会摧毁项目已有的 `AGENTS.md` | 临时文件 + `rename` 原子替换 |
+| M-3 | Medium | 循环守卫把客户端可控、无长度上限的工具名写进审计表，且每次被拒调用都写一行 | 工具名按 `maxAuditSummary` 钳制；`loop_detected` 审计行按 `(连接, 工具)` 每分钟合并 |
+| M-4 | Medium | 围栏检测不符合 CommonMark（与 C-2 同一问题） | 同 C-2 |
+| M-5 | Medium | `oneLine` 挡不住 Unicode 行分隔符与 `@` 伪造 mention；app 名是 DCR 时客户端自选的 | 剥 `U+0085/U+2028/U+2029`、零宽与 bidi 控制符、`@`；`TestThePromptHasExactlyOneMention` |
+| M-6 | Medium | `sanitiseHandoffSource` 同样漏 Unicode 行分隔符，且字节截断可产出非法 UTF-8（下次 `read_handoff` 会把文件当二进制拒绝） | 同上 + `util.TruncateUTF8`；`TestTheLabelIsCutOnACharacterBoundary` |
+| M-7 | Medium | 导出把 `args_summary` 里的完整命令文本变成可下载文件（M4 F-11 的延伸） | **未修**，与 F-11 合并为同一待办 |
+| L-1…L-18 | Low | 计划阶段就创建 `.agents`、守卫 params 类型断言失败时 fail-open、`loop_detected` 事件面板未订阅、导出截断 off-by-one、`since` 解析失败静默忽略、`connection_id` 无长度上限、`envBool` 对无法解析的值 fail-open、标记检测非原子、读文件 TOCTOU、`beeep.AppName` 并发写、审计不记录面板写文件、导出是 GET 无 CSRF 等 | 除 L-10（非原子，M2 的 rename 已使其原子化）、L-16（`clientNameFromMetadata` 手写 JSON，属 M1 既有代码）、L-18（GET 导出，攻击者读不到响应）外全部修复 |
+
+### 修复清单中的实现缺陷
+
+审查之外，测试还抓到两个实现缺陷：
+
+- **执行路径的拒绝理由丢失**：`runWriteHandoff` 的 `exists` 拒绝被 `errActionFailed` 包装成通用文本，
+  模型只看到"批准了但没能执行"。`executeApproved` 返回的动作自身结果被 `approval_status` 丢弃。
+  修法是 `err != nil && done != nil` 时把 `done` 一并返回。
+- **`resolveHandoffForCreate` 在计划阶段就建 `.agents` 目录**：拒绝一张卡会留下空目录，
+  而 `workspace_status` 把该目录的存在报告为指令文件，模型会去找一份不存在的交接说明。
+  修法是建完即删（仅当是本次调用创建且仍为空），由 `applyHandoffWrite` 在批准后重建。
+
+### 未修复项
+
+| # | 问题 | 状态 |
+|---|---|---|
+| 安全 M-7 | 导出把命令文本变成可下载文件 | 未修，与 M4 F-11 合并为同一待办 |
+| 安全 L-16 | `clientNameFromMetadata` 手写 JSON 字段提取（不处理转义） | 未修，M1 既有代码；M5 是第一个消费者 |
+| 安全 L-18 | 导出是 GET，无 CSRF 校验 | 未修：攻击者读不到响应（无 CORS 头、`X-Frame-Options: DENY`、Host 白名单挡住 rebinding），只能强制下载 |
+| 正确性 H-5 | 面板测试对 store 层上限零覆盖 | 设计取舍：两层上限分离，store 自己的测试覆盖其钳制 |
+| 正确性 L-2 | `TestALinkedRulesFileIsRefused` 在无符号链接权限的环境会静默跳过 | 未修：本机不跳过；CI 跑 ubuntu-latest，`os.Symlink` 可用 |
 
 ## 复现审查
 
