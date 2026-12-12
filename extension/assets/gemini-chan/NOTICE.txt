@@ -1,0 +1,32 @@
+Gemini-chan Q版形象美术资产来源与许可说明 (NOTICE)
+
+1. 本目录 (assets/ 及 assets/blink/) 中的 16 套 Q 版 Gemini-chan 立绘差分、眨眼覆盖层及插件图标 logo.png 来自开源项目：
+   - 角色动作与立绘仓库：KCFindstr/hagemi-pet-agy (https://github.com/KCFindstr/hagemi-pet-agy)
+   - 上游美术来源：CrossPet (https://github.com/lokicorvus/crosspet)
+   - 原创角色设定：ZipZipPipe (@zipzip)
+
+2. 授权协议：
+   - 上述角色美术资产依据 Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International (CC BY-NC-SA 4.0) 协议发布与使用，仅限非商业用途并须保留署名与相同方式共享说明。
+   - 协议全文：https://creativecommons.org/licenses/by-nc-sa/4.0/
+
+3. 状态映射说明（共 16 个槽位）：
+   idle.webp           <- idle.webp
+   thinking.webp       <- thinking.webp
+   working.webp        <- busy_left.webp
+   reading.webp        <- reading.webp
+   writing.webp        <- writing.webp
+   running.webp        <- running.webp
+   searching.webp      <- searching.webp
+   delegating.webp     <- delegating.webp
+   drawing.webp        <- drawing.webp
+   cache_happy.webp    <- happy.webp
+   cache_proud.webp    <- proud.webp
+   context_warn.webp   <- tired.webp
+   context_danger.webp <- compact.webp
+   error.webp          <- oops.webp
+   pat.webp            <- pat.webp
+   sleeping.webp       <- sleeping.webp
+
+4. 界面矢量图标（icons/ 及 icons.js）：
+   - 来自 Lucide Icons (https://github.com/lucide-icons/lucide)
+   - 授权协议：ISC License (https://github.com/lucide-icons/lucide/blob/main/LICENSE)
