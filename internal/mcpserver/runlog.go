@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"sync"
 	"time"
+
+	"github.com/arisvia/cyrene-bridge/internal/util"
 )
 
 // A job's output is unbounded, and the model does not read it until it asks.
@@ -45,14 +47,14 @@ func openRingLog(path string, limit int64) (*ringLog, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, err
 	}
-	// The mode is advisory on Windows; restrictToCurrentUser below is what
+	// The mode is advisory on Windows; util.RestrictToCurrentUser below is what
 	// actually narrows the ACL, the same way the database and the panel
 	// secrets are narrowed.
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
 	if err != nil {
 		return nil, err
 	}
-	if err := restrictToCurrentUser(path); err != nil {
+	if err := util.RestrictToCurrentUser(path); err != nil {
 		_ = f.Close()
 		return nil, err
 	}
@@ -124,7 +126,7 @@ func (r *ringLog) Finalize() error {
 	if err := os.WriteFile(tmp, buf[:n], 0o600); err != nil {
 		return err
 	}
-	if err := restrictToCurrentUser(tmp); err != nil {
+	if err := util.RestrictToCurrentUser(tmp); err != nil {
 		_ = os.Remove(tmp)
 		return err
 	}

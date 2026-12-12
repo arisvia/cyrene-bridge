@@ -33,51 +33,43 @@ type patchLine struct {
 }
 
 // parsePatch reads a unified diff fragment. Header lines before the first @@
-// are ignored, so a patch may carry its --- and +++ lines or not.
+// are ignored, so a patch may carry its --- and +++ lines or not. Line counts
+// in the @@ header are advisory: each hunk runs until the next @@ or EOF, and
+// safety is enforced by exact context matching in applyHunks.
 func parsePatch(patch string) ([]patchHunk, error) {
-	lines := strings.Split(strings.ReplaceAll(patch, "\r\n", "\n"), "\n")
+	norm := strings.ReplaceAll(patch, "\r\n", "\n")
+	norm = strings.TrimSuffix(norm, "\n")
+	lines := strings.Split(norm, "\n")
 	var hunks []patchHunk
 	var cur *patchHunk
-	// remainingOld is how many lines the current hunk still expects on the old
-	// side, counted from its header. Reading the body by count rather than by
-	// "until the next @@" is what makes a truncated patch detectable, and what
-	// stops a blank line from being mistaken for the end of the hunk.
-	remainingOld, remainingNew := 0, 0
 
 	for i, raw := range lines {
 		line := strings.TrimSuffix(raw, "\r")
 		switch {
 		case strings.HasPrefix(line, "@@"):
-			if cur != nil && (remainingOld > 0 || remainingNew > 0) {
-				return nil, fmt.Errorf("line %d: the previous hunk ends before its header's line count is reached "+
-					"(%d old, %d new lines still expected)", i+1, remainingOld, remainingNew)
+			if cur != nil && len(cur.lines) == 0 {
+				return nil, fmt.Errorf("line %d: the previous hunk has no lines", i+1)
 			}
 			h, err := parseHunkHeader(line)
 			if err != nil {
 				return nil, fmt.Errorf("line %d: %w", i+1, err)
 			}
+			h.oldCount, h.newCount = 0, 0
 			hunks = append(hunks, h)
 			cur = &hunks[len(hunks)-1]
-			remainingOld, remainingNew = h.oldCount, h.newCount
 		case cur == nil:
 			// Text before the first hunk header: a file header or a comment.
-			continue
-		case remainingOld == 0 && remainingNew == 0:
-			// The hunk is complete. Anything after it is the next hunk's
-			// header or a trailing blank line, never a body line.
 			continue
 		case strings.HasPrefix(line, "\\"):
 			// "\ No newline at end of file" carries no content.
 			continue
 		case line == "":
 			// A blank line inside a hunk body. Editors and chat clients strip
-			// the leading space from an empty context line, so this is treated
-			// as a context line with no text rather than skipped: skipping it
-			// would shift every following line and apply the patch one line
-			// early.
+			// the leading space from an empty context line, so treat it as an
+			// empty context line.
 			cur.lines = append(cur.lines, patchLine{op: ' ', text: ""})
-			remainingOld--
-			remainingNew--
+			cur.oldCount++
+			cur.newCount++
 		default:
 			op := line[0]
 			if op != ' ' && op != '-' && op != '+' {
@@ -86,24 +78,20 @@ func parsePatch(patch string) ([]patchHunk, error) {
 			cur.lines = append(cur.lines, patchLine{op: op, text: line[1:]})
 			switch op {
 			case ' ':
-				remainingOld--
-				remainingNew--
+				cur.oldCount++
+				cur.newCount++
 			case '-':
-				remainingOld--
+				cur.oldCount++
 			case '+':
-				remainingNew--
+				cur.newCount++
 			}
 		}
-		if remainingOld < 0 || remainingNew < 0 {
-			return nil, fmt.Errorf("line %d: the hunk has more lines than its header declares", i+1)
-		}
-	}
-	if cur != nil && (remainingOld > 0 || remainingNew > 0) {
-		return nil, fmt.Errorf("the patch ends before the last hunk's line count is reached "+
-			"(%d old, %d new lines still expected)", remainingOld, remainingNew)
 	}
 	if len(hunks) == 0 {
 		return nil, errors.New("the patch has no @@ hunk header")
+	}
+	if len(hunks[len(hunks)-1].lines) == 0 {
+		return nil, errors.New("the last hunk has no lines")
 	}
 	return hunks, nil
 }
@@ -151,25 +139,60 @@ func parseRange(field string, sign byte) (start, count int, err error) {
 	return start, count, nil
 }
 
-// applyHunks produces the patched content. A context line that does not match
-// what is in the file means the patch was written against a different version,
-// and the patch is refused rather than applied at a guessed position.
+func hunkExpectedOld(h patchHunk) []string {
+	var old []string
+	for _, pl := range h.lines {
+		if pl.op == ' ' || pl.op == '-' {
+			old = append(old, pl.text)
+		}
+	}
+	return old
+}
+
+func linesMatchAt(lines []string, idx int, expected []string) bool {
+	if idx < 0 || idx+len(expected) > len(lines) {
+		return false
+	}
+	for i, want := range expected {
+		if lines[idx+i] != want {
+			return false
+		}
+	}
+	return true
+}
+
+// applyHunks produces the patched content. Context lines must match verbatim;
+// if the declared line number has drifted slightly, the hunk is relocated only
+// when its exact context matches a single unique position in the remaining file.
 func applyHunks(before string, hunks []patchHunk) (string, int, int, error) {
 	lines := splitLines(before)
-	// Whether the original ended with a newline is a property of the file, not
-	// of the patch, and a patch must not change it: adding one to a file that
-	// had none is an unapproved modification.
+	eol := "\n"
+	if strings.Contains(before, "\r\n") {
+		eol = "\r\n"
+	}
 	hadFinalNewline := strings.HasSuffix(before, "\n")
 	var out []string
 	pos := 0 // index into lines, 0-based
 	added, removed := 0, 0
 
 	for hi, h := range hunks {
-		// The hunk header is 1-based; a start of 0 means "before the first
-		// line", which only appears for a new file.
 		target := h.oldStart - 1
 		if target < 0 {
 			target = 0
+		}
+		expectedOld := hunkExpectedOld(h)
+		if len(expectedOld) > 0 && (target < pos || !linesMatchAt(lines, target, expectedOld)) {
+			var matches []int
+			for cand := pos; cand+len(expectedOld) <= len(lines); cand++ {
+				if linesMatchAt(lines, cand, expectedOld) {
+					matches = append(matches, cand)
+				}
+			}
+			if len(matches) == 1 {
+				target = matches[0]
+			} else if len(matches) > 1 {
+				return "", 0, 0, fmt.Errorf("hunk %d does not apply at line %d, and its context matches %d locations; provide more context or the exact line number", hi+1, h.oldStart, len(matches))
+			}
 		}
 		if target > len(lines) {
 			return "", 0, 0, fmt.Errorf("hunk %d starts at line %d, past the end of the file (%d lines)",
@@ -207,11 +230,9 @@ func applyHunks(before string, hunks []patchHunk) (string, int, int, error) {
 	}
 	out = append(out, lines[pos:]...)
 
-	// The original's final-newline state is preserved, so a patch cannot add
-	// one to a file that had none or remove one from a file that had it.
-	result := strings.Join(out, "\n")
+	result := strings.Join(out, eol)
 	if len(out) > 0 && hadFinalNewline {
-		result += "\n"
+		result += eol
 	}
 	return result, added, removed, nil
 }

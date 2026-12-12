@@ -553,12 +553,33 @@ func TestTheJobLimitIsPerConnection(t *testing.T) {
 
 // -------------------------------------------------------------------- tasks
 
+func TestTaskEchoHelper(t *testing.T) {
+	for i, a := range os.Args {
+		if a == "--echo-task-arg" && i+1 < len(os.Args) {
+			fmt.Println(os.Args[i+1])
+			os.Exit(0)
+		}
+	}
+}
+
+func echoTaskArgv(t *testing.T, text string) []string {
+	t.Helper()
+	if os.PathSeparator != '\\' {
+		return []string{"echo", text}
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	return []string{exe, "-test.run=^TestTaskEchoHelper$", "--", "--echo-task-arg", text}
+}
+
 func TestRunTaskRunsTheRegisteredArgv(t *testing.T) {
 	h, _ := newCommandHarness(t)
 	grantPerm(t, h, "conn1", store.PermRead, store.DecisionAllow)
 	grantCommand(t, h, "conn1", store.DecisionAllow)
 	if err := h.store.SetTasks(context.Background(), "proj", []store.Task{
-		{Name: "greet", Argv: []string{"echo", "from-the-task"}, Description: "says hello"},
+		{Name: "greet", Argv: echoTaskArgv(t, "from-the-task"), Description: "says hello"},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -583,7 +604,7 @@ func TestRunTaskDoesNotGoThroughAShell(t *testing.T) {
 	marker := filepath.Join(h.root, "shell-ran.txt")
 	if err := h.store.SetTasks(context.Background(), "proj", []store.Task{
 		// If this went through a shell, the redirection would create the file.
-		{Name: "meta", Argv: []string{"echo", "x > " + marker}},
+		{Name: "meta", Argv: echoTaskArgv(t, "x > "+marker)},
 	}); err != nil {
 		t.Fatal(err)
 	}

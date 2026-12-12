@@ -57,6 +57,13 @@ type JobControl interface {
 	ForgetConnection(connectionID string)
 }
 
+// SOTAControl is an optional interface implemented by the MCP layer to toggle
+// SOTA autonomous mode from the panel without coupling existing JobControl mocks.
+type SOTAControl interface {
+	SOTAMode() bool
+	SetSOTAMode(enabled bool)
+}
+
 // New returns a panel Server. auth must be non-nil: every route but login
 // requires a session.
 func New(cfg *config.Config, s *store.Store, auth *Auth) *Server {
@@ -73,6 +80,8 @@ func (p *Server) SetJobControl(j JobControl) { p.jobs = j }
 func (p *Server) Register(mux *http.ServeMux) {
 	// Login is the only route reachable without a session, and it is still
 	// limited to local requests.
+	// Preflight for browser-extension callers talking to loopback /api/*.
+	mux.HandleFunc("OPTIONS /api/{rest...}", p.local(p.handlePreflight))
 	mux.HandleFunc("POST /api/login", p.local(p.handleLogin))
 	mux.HandleFunc("POST /api/logout", p.requireSession(p.handleLogout))
 	mux.HandleFunc("GET /api/status", p.requireSession(p.handleStatus))
@@ -113,6 +122,14 @@ func (p *Server) Register(mux *http.ServeMux) {
 	// visible and removable from the same place that granted them.
 	mux.HandleFunc("GET /api/prefixes", p.requireSession(p.handlePrefixes))
 	mux.HandleFunc("POST /api/prefixes/remove", p.requireSession(p.handleRemovePrefix))
+	// SOTA autonomous agent mode toggle.
+	mux.HandleFunc("POST /api/sota", p.requireSession(p.handleSOTAMode))
+	// Git branch & recent commit summary for workspaces.
+	mux.HandleFunc("GET /api/git/summary", p.requireSession(p.handleGitSummary))
+	// Scoped environment variables / secrets (write-only values, masked reads).
+	mux.HandleFunc("GET /api/env", p.requireSession(p.handleEnvList))
+	mux.HandleFunc("POST /api/env", p.requireSession(p.handleEnvSet))
+	mux.HandleFunc("POST /api/env/delete", p.requireSession(p.handleEnvDelete))
 }
 
 // local rejects anything that did not really originate on this machine.
@@ -132,8 +149,32 @@ func (p *Server) local(next http.HandlerFunc) http.HandlerFunc {
 			})
 			return
 		}
+		p.applyCORS(w, r)
 		next(w, r)
 	}
+}
+
+// applyCORS echoes verified local or browser-extension origins so the Cyrene
+// Bridge Chrome/Edge extension can call /api/* directly over loopback.
+func (p *Server) applyCORS(w http.ResponseWriter, r *http.Request) {
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin == "" || !p.originOK(r) {
+		return
+	}
+	h := w.Header()
+	h.Set("Access-Control-Allow-Origin", origin)
+	h.Set("Vary", "Origin")
+	h.Set("Access-Control-Allow-Credentials", "true")
+	h.Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-CSRF-Token")
+	h.Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+}
+
+func (p *Server) handlePreflight(w http.ResponseWriter, r *http.Request) {
+	if !p.originOK(r) {
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // requireSession enforces a valid panel session, and for write methods a
@@ -175,6 +216,9 @@ func (p *Server) requireSession(next http.HandlerFunc) http.HandlerFunc {
 // originOK accepts only the exact origins this panel is served from. An empty
 // Origin is refused: the panel always sends one on writes, and accepting none
 // would let a plain cross-site form submission through.
+// Installed browser extensions (chrome-extension://, moz-extension://) are
+// also allowed on loopback since web pages cannot forge extension Origin
+// headers and every route still requires a password session + CSRF token.
 func (p *Server) originOK(r *http.Request) bool {
 	origin := strings.ToLower(strings.TrimSpace(r.Header.Get("Origin")))
 	if origin == "" || origin == "null" {
@@ -186,7 +230,28 @@ func (p *Server) originOK(r *http.Request) bool {
 			return true
 		}
 	}
+	for _, prefix := range []string{"chrome-extension://", "moz-extension://"} {
+		if strings.HasPrefix(origin, prefix) {
+			id := origin[len(prefix):]
+			if isValidExtensionID(id) {
+				return true
+			}
+		}
+	}
 	return false
+}
+
+func isValidExtensionID(id string) bool {
+	if len(id) < 8 || len(id) > 64 {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
+			return false
+		}
+	}
+	return true
 }
 
 func (p *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
@@ -220,7 +285,11 @@ func (p *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p.auth.setSessionCookies(w, token, csrf)
-	util.WriteJSON(w, http.StatusOK, map[string]any{"ok": true, "csrf_token": csrf})
+	util.WriteJSON(w, http.StatusOK, map[string]any{
+		"ok":            true,
+		"session_token": token,
+		"csrf_token":    csrf,
+	})
 }
 
 func (p *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
@@ -289,6 +358,12 @@ func (p *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	if workspaces == nil {
 		workspaces = []store.Workspace{}
 	}
+	wsWithGit := enrichWorkspacesWithGit(ctx, workspaces)
+
+	sotaEnabled := false
+	if sc, ok := p.jobs.(SOTAControl); ok {
+		sotaEnabled = sc.SOTAMode()
+	}
 
 	util.WriteJSON(w, http.StatusOK, map[string]any{
 		"origin": p.cfg.Origin,
@@ -299,8 +374,9 @@ func (p *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		},
 		"pairings":    pairings,
 		"connections": conns,
-		"workspaces":  workspaces,
+		"workspaces":  wsWithGit,
 		"policies":    policies,
+		"sota_mode":   sotaEnabled,
 		"now":         time.Now().Unix(),
 	})
 }
@@ -946,4 +1022,23 @@ func (p *Server) handleRemovePrefix(w http.ResponseWriter, r *http.Request) {
 		"connection_id": body.ConnectionID, "workspace_id": body.WorkspaceID,
 	})
 	util.WriteJSON(w, http.StatusOK, map[string]any{"removed": true})
+}
+
+// ------------------------------------------------------------------ SOTA mode
+
+func (p *Server) handleSOTAMode(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Enabled bool `json:"enabled"`
+	}
+	if !decode(w, r, &body) {
+		return
+	}
+	sc, ok := p.jobs.(SOTAControl)
+	if !ok {
+		fail(w, http.StatusServiceUnavailable, "unavailable", "SOTA mode control is not attached")
+		return
+	}
+	sc.SetSOTAMode(body.Enabled)
+	p.events.Publish("sota_mode", map[string]bool{"enabled": body.Enabled})
+	util.WriteJSON(w, http.StatusOK, map[string]any{"enabled": body.Enabled})
 }

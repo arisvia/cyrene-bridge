@@ -55,7 +55,7 @@ func Parse(args []string) (*Config, error) {
 	fs.StringVar(&c.DataDir, "data-dir", envStr("CYRENE_BRIDGE_DATA_DIR", defaultDataDir()),
 		"state directory (SQLite, trash, run logs, secret key)")
 	fs.StringVar(&c.Password, "password", envStr("CYRENE_BRIDGE_PASSWORD", ""),
-		"panel password; unused in M1 because the panel is loopback-only")
+		"panel password; if empty, a random password is generated in <data-dir>/panel.password")
 	fs.IntVar(&approvalWait, "approval-wait", envInt("CYRENE_BRIDGE_APPROVAL_WAIT", 15),
 		"seconds to wait for an approval inside the same turn (0-45)")
 	fs.StringVar(&c.DCRToken, "dcr-token", envStr("CYRENE_BRIDGE_DCR_TOKEN", ""),

@@ -36,25 +36,33 @@ const (
 // error, unknown permission key -> Deny. Callers must not second-guess this
 // by falling back to a default.
 func (e *Engine) Check(ctx context.Context, connectionID, workspaceID, permKey string) Decision {
+	d, _ := e.CheckPolicy(ctx, connectionID, workspaceID, permKey)
+	return d
+}
+
+// CheckPolicy is Check plus the backing policy row when the decision is Allow
+// or Ask, so callers that also need the revision or sibling permission keys
+// do not query the database a second time.
+func (e *Engine) CheckPolicy(ctx context.Context, connectionID, workspaceID, permKey string) (Decision, *store.Policy) {
 	if connectionID == "" || workspaceID == "" || permKey == "" {
-		return Deny
+		return Deny, nil
 	}
 	p, err := e.store.GetPolicy(ctx, connectionID, workspaceID)
 	if err != nil {
 		if !errors.Is(err, store.ErrNotFound) {
 			// A database failure must not become an accidental grant.
-			return Deny
+			return Deny, nil
 		}
-		return Deny
+		return Deny, nil
 	}
 	d := p.Perm(permKey)
 	switch d {
 	case string(Allow):
-		return Allow
+		return Allow, p
 	case string(Ask):
-		return Ask
+		return Ask, p
 	default:
-		return Deny
+		return Deny, nil
 	}
 }
 

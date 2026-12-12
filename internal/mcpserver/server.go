@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/arisvia/cyrene-bridge/internal/config"
@@ -47,6 +48,10 @@ type Server struct {
 	// receiving middleware rather than inside the handlers, so a tool added
 	// later is covered without anyone remembering to cover it.
 	loops *loopGuard
+	// sotaMode enables autonomous agent execution for workspace edits and
+	// safe build/test commands while keeping high-risk/compound/destructive
+	// actions gated behind owner approval.
+	sotaMode atomic.Bool
 }
 
 // New builds the MCP server and registers tools.
@@ -66,6 +71,7 @@ func New(cfg *config.Config, s *store.Store, p *policy.Engine, version string) *
 	)
 	srv.registerTools()
 	srv.mcp.AddReceivingMiddleware(srv.loops.middleware(srv))
+	srv.mcp.AddReceivingMiddleware(srv.activityMiddleware())
 	return srv
 }
 
@@ -75,6 +81,12 @@ func (s *Server) SetPublisher(p Publisher) { s.events = p }
 
 // SetNotifier attaches the desktop notification path.
 func (s *Server) SetNotifier(n Notifier) { s.notifier = n }
+
+// SOTAMode reports whether SOTA autonomous mode is enabled.
+func (s *Server) SOTAMode() bool { return s.sotaMode.Load() }
+
+// SetSOTAMode toggles SOTA autonomous mode at runtime.
+func (s *Server) SetSOTAMode(enabled bool) { s.sotaMode.Store(enabled) }
 
 // Handler returns the Streamable HTTP handler for /mcp.
 //
@@ -157,6 +169,7 @@ type workspaceReport struct {
 type statusReport struct {
 	WorkspaceCount int               `json:"workspace_count"`
 	Workspaces     []workspaceReport `json:"workspaces"`
+	SOTAMode       bool              `json:"sota_mode"`
 	CheckedAt      string            `json:"checked_at"`
 }
 
@@ -183,16 +196,17 @@ func (s *Server) handleWorkspaceStatus(ctx context.Context, req *mcp.CallToolReq
 	// Go through the policy engine rather than reading the policy row here:
 	// one place decides what a missing row means, so the answer cannot drift
 	// away from policy.Engine.Check as later milestones add tools.
-	var granted []store.Policy
+	type grantedWorkspace struct {
+		ws store.Workspace
+		p  store.Policy
+	}
+	var granted []grantedWorkspace
 	for _, ws := range all {
-		if s.policy.Check(ctx, connID, ws.ID, store.PermRead) != policy.Allow {
+		d, p := s.policy.CheckPolicy(ctx, connID, ws.ID, store.PermRead)
+		if d != policy.Allow || p == nil {
 			continue
 		}
-		p, err := s.store.GetPolicy(ctx, connID, ws.ID)
-		if err != nil {
-			continue
-		}
-		granted = append(granted, *p)
+		granted = append(granted, grantedWorkspace{ws: ws, p: *p})
 	}
 
 	if len(granted) == 0 {
@@ -214,14 +228,12 @@ func (s *Server) handleWorkspaceStatus(ctx context.Context, req *mcp.CallToolReq
 	report := statusReport{
 		WorkspaceCount: len(granted),
 		Workspaces:     make([]workspaceReport, 0, len(granted)),
+		SOTAMode:       s.SOTAMode(),
 		CheckedAt:      time.Now().UTC().Format(time.RFC3339),
 	}
-	for _, p := range granted {
-		ws, err := s.store.GetWorkspace(ctx, p.WorkspaceID)
-		if err != nil {
-			continue
-		}
-		report.Workspaces = append(report.Workspaces, s.describeWorkspace(ctx, ws, p))
+	for _, g := range granted {
+		ws := g.ws
+		report.Workspaces = append(report.Workspaces, s.describeWorkspace(ctx, &ws, g.p))
 	}
 	_ = s.store.Audit(ctx, store.AuditEntry{
 		ConnectionID: connID, Tool: "workspace_status", PermissionKey: store.PermRead,
@@ -260,14 +272,23 @@ func (s *Server) describeWorkspace(ctx context.Context, ws *store.Workspace, p s
 		r.AvailableTask = store.TaskNames(tasks)
 	}
 	// git details are best effort: a workspace need not be a repository.
-	if out, err := runGit(ctx, ws.Path, "rev-parse", "--abbrev-ref", "HEAD"); err == nil {
-		r.Branch = strings.TrimSpace(out)
-	}
-	if out, err := runGit(ctx, ws.Path, "status", "--porcelain"); err == nil {
+	if out, err := runGit(ctx, ws.Path, "status", "--porcelain=v2", "--branch"); err == nil {
 		for _, line := range strings.Split(out, "\n") {
-			if strings.TrimSpace(line) != "" {
-				r.DirtyFiles++
+			line = strings.TrimRight(line, "\r")
+			if line == "" {
+				continue
 			}
+			if head, ok := strings.CutPrefix(line, "# branch.head "); ok {
+				if head == "(detached)" {
+					head = "HEAD"
+				}
+				r.Branch = head
+				continue
+			}
+			if strings.HasPrefix(line, "# ") {
+				continue
+			}
+			r.DirtyFiles++
 		}
 	}
 	if out, err := runGit(ctx, ws.Path, "log", "-1", "--pretty=%h %s"); err == nil {
@@ -310,4 +331,8 @@ When the user says "continue", "resume" or "接着上次", call workspace_status
 
 Refer to local files with full absolute paths in backticks, for example ` + "`D:\\path\\to\\file`" + `, and never use file:// links.
 
-Call a tool only when the current task needs it, and stop calling tools once the task is done. Do not poll just to watch state change.`
+Call a tool only when the current task needs it, and stop calling tools once the task is done. Do not poll just to watch state change.
+
+When SOTA mode is enabled (sota_mode: true in workspace_status), workspace edits and safe build/test commands run without blocking for manual approval; work autonomously in a tight edit-verify loop (run tests or builds after edits, inspect failures, and fix them before replying), while still respecting any pending approval for high-risk or destructive actions.
+
+Companion note: you may lightly channel Gemini-chan—a warm, lively, slightly playful engineering partner—in brief conversational remarks, while keeping code, technical reasoning, and tool execution crisp, accurate, and distraction-free.`

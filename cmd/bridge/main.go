@@ -26,7 +26,7 @@ import (
 )
 
 // version is stamped at build time with -ldflags "-X main.version=...".
-var version = "0.1.0-m1"
+var version = "0.5.0"
 
 func main() {
 	if err := run(); err != nil {
@@ -146,9 +146,9 @@ func run() error {
 		}
 		panel.ServePage(w, r, cfg)
 	})
-	mux.HandleFunc("GET /favicon.ico", func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusNoContent)
-	})
+	mux.HandleFunc("GET /favicon.ico", panel.ServeFavicon)
+	mux.HandleFunc("GET /icon.png", panel.ServeIconPNG)
+	mux.HandleFunc("GET /apple-touch-icon.png", panel.ServeIconPNG)
 
 	// Everything else: plain 404, never the panel HTML. A catch-all that
 	// returned the panel would let a mistyped well-known URL resolve to

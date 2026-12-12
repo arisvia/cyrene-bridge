@@ -107,7 +107,7 @@ func NewAuth(dataDir, password string) (*Auth, error) {
 	}
 	// 0o600 means nothing on Windows, and a permissive umask can widen it on
 	// POSIX: this file is the panel password in plaintext.
-	if err := restrictToCurrentUser(path); err != nil {
+	if err := util.RestrictToCurrentUser(path); err != nil {
 		return nil, fmt.Errorf("secure panel password file: %w", err)
 	}
 	if err := a.setPassword(generated); err != nil {
@@ -145,7 +145,7 @@ func (a *Auth) verifyPassword(pw string) bool {
 func loadOrCreateKey(path string) ([]byte, error) {
 	if data, err := os.ReadFile(path); err == nil && len(data) >= 32 {
 		// An existing key may predate the ACL tightening; secure it again.
-		if err := restrictToCurrentUser(path); err != nil {
+		if err := util.RestrictToCurrentUser(path); err != nil {
 			return nil, fmt.Errorf("secure secret key: %w", err)
 		}
 		return data[:32], nil
@@ -158,7 +158,7 @@ func loadOrCreateKey(path string) ([]byte, error) {
 		return nil, fmt.Errorf("write secret key: %w", err)
 	}
 	// This key signs panel sessions: anyone who can read it can mint one.
-	if err := restrictToCurrentUser(path); err != nil {
+	if err := util.RestrictToCurrentUser(path); err != nil {
 		return nil, fmt.Errorf("secure secret key: %w", err)
 	}
 	return key, nil
@@ -318,7 +318,16 @@ func clearSessionCookies(w http.ResponseWriter) {
 var errNoSession = errors.New("no valid panel session")
 
 // sessionFromRequest returns the CSRF token bound to the request's session.
+// Browser extensions authenticate with Authorization: Bearer <session_token>
+// to avoid cross-site SameSite cookie restrictions on loopback; web callers
+// continue to use the HttpOnly session cookie.
 func (a *Auth) sessionFromRequest(r *http.Request) (csrf string, err error) {
+	if authz := strings.TrimSpace(r.Header.Get("Authorization")); len(authz) > 7 && strings.EqualFold(authz[:7], "Bearer ") {
+		if csrf, ok := a.validateSession(strings.TrimSpace(authz[7:])); ok {
+			return csrf, nil
+		}
+		return "", errNoSession
+	}
 	c, err := r.Cookie(sessionCookie)
 	if err != nil || c.Value == "" {
 		return "", errNoSession

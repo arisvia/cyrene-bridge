@@ -174,6 +174,14 @@ func (s *Server) handleRunCommand(ctx context.Context, req *mcp.CallToolRequest,
 		}, dir, analysis, started, "prefix"), nil, nil
 	}
 
+	// SOTA autonomous mode auto-runs recognized safe build/test/inspect commands
+	// while keeping high-risk, compound, and unknown commands gated by approval.
+	if s.SOTAMode() && analysis.Level == cmdrisk.LevelSafe {
+		return s.runApprovedCommand(ctx, connID, in.Project, runCommandPayload{
+			Command: command, Cwd: in.Cwd, Timeout: in.Timeout, Background: in.Background,
+		}, dir, analysis, started, "sota"), nil, nil
+	}
+
 	if g.decision == policy.Allow {
 		return s.runApprovedCommand(ctx, connID, in.Project, runCommandPayload{
 			Command: command, Cwd: in.Cwd, Timeout: in.Timeout, Background: in.Background,
@@ -460,7 +468,7 @@ func (s *Server) handleRunTask(ctx context.Context, req *mcp.CallToolRequest, in
 	// A registered task still needs the owner's decision: it is a command. What
 	// the registry buys is that there is no string to compose and no shell to
 	// read it.
-	if g.decision != policy.Allow {
+	if g.decision != policy.Allow && !(s.SOTAMode() && analysis.Level == cmdrisk.LevelSafe) {
 		res, err := s.requestApproval(ctx, connID, in.Project, g, approvalRequest{
 			Action:  tool,
 			PermKey: store.PermCommand,

@@ -105,15 +105,14 @@ func (s *Server) checkGate(ctx context.Context, connID, project, permKey, tool s
 	// The policy check comes first, and against the workspace row rather than
 	// the path: a connection must not learn that a workspace exists by
 	// guessing its name.
-	decision := s.policy.Check(ctx, connID, project, permKey)
-	if decision == policy.Deny {
+	decision, p := s.policy.CheckPolicy(ctx, connID, project, permKey)
+	if decision == policy.Deny || p == nil {
 		return nil, errDenied{policy.DenialMessage(connID, project, permKey, tool)}
 	}
-	p, err := s.store.GetPolicy(ctx, connID, project)
-	if err != nil {
-		// The engine already answered deny for a missing row, so a failure here
-		// is a real database problem.
-		return nil, errDenied{policy.DenialMessage(connID, project, permKey, tool)}
+	// SOTA autonomous mode upgrades `ask` to `allow` for workspace edits
+	// (never for `deny`, `delete`, or `push`).
+	if s.SOTAMode() && permKey == store.PermWrite && decision == policy.Ask {
+		decision = policy.Allow
 	}
 	ws, err := s.store.GetWorkspace(ctx, project)
 	if err != nil {
@@ -235,26 +234,33 @@ func (s *Server) requestApproval(ctx context.Context, connID, project string, g 
 	}, false), nil
 }
 
-// waitForDecision polls for a decision until the window closes. Polling is
-// simpler than a per-request channel and costs one indexed query per second.
+// waitForDecision waits for a decision until the window closes, waking
+// immediately when the store records a decision or invalidation.
 func (s *Server) waitForDecision(ctx context.Context, id string, window time.Duration) (*store.Approval, error) {
-	deadline := time.Now().Add(window)
-	ticker := time.NewTicker(250 * time.Millisecond)
-	defer ticker.Stop()
+	ch, unsubscribe := s.store.SubscribeApproval(id)
+	defer unsubscribe()
+	a, err := s.store.GetApproval(ctx, id)
+	if err != nil {
+		return nil, nil
+	}
+	if a.Status != store.ApprovalPending {
+		return a, nil
+	}
+	timer := time.NewTimer(window)
+	defer timer.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return nil, nil // the caller reports pending; the record survives
-		case <-ticker.C:
+		case <-timer.C:
+			return nil, nil
+		case <-ch:
 			a, err := s.store.GetApproval(ctx, id)
 			if err != nil {
 				return nil, nil
 			}
 			if a.Status != store.ApprovalPending {
 				return a, nil
-			}
-			if time.Now().After(deadline) {
-				return nil, nil
 			}
 		}
 	}
@@ -299,72 +305,38 @@ func (s *Server) applyDecision(ctx context.Context, connID, project string, g *g
 		}, false), nil
 	}
 
-	// Approved. Claim the request before running it, so a request that timed
-	// out inside its turn and is collected later through approval_status
+	// Approved. Claim and execute through the shared path so a request that
+	// timed out inside its turn and is collected later through approval_status
 	// cannot be carried out twice.
-	claimed, err := s.store.ClaimApproved(ctx, a.ID)
-	if err != nil {
-		if errors.Is(err, store.ErrAlreadyClaimed) {
-			return jsonResult(map[string]any{
-				"status": "executing", "tool": req.Action, "request_id": a.ID,
-				"message":   "this request is already being carried out",
-				"next_step": "Call approval_status with this request_id to collect the result.",
-			}, false), nil
-		}
-		return nil, fmt.Errorf("the request could not be claimed: %w", err)
-	}
-	run, ok := s.actions[claimed.Action]
-	if !ok {
-		_ = s.store.FailExecution(ctx, claimed.ID, "no such action in this build")
+	res, _, err := s.runClaimedApproval(ctx, connID, a)
+	switch {
+	case errors.Is(err, store.ErrAlreadyClaimed):
+		return jsonResult(map[string]any{
+			"status": "executing", "tool": req.Action, "request_id": a.ID,
+			"message":   "this request is already being carried out",
+			"next_step": "Call approval_status with this request_id to collect the result.",
+		}, false), nil
+	case errors.Is(err, errUnknownAction):
 		return jsonResult(map[string]any{
 			"status": "error", "tool": req.Action,
 			"message":   "this build cannot carry out that action",
 			"next_step": "Report this to the user.",
 		}, true), nil
-	}
-	// The permission is checked again here, against the policy as it is now
-	// rather than as it was when the request was created. A grant can be
-	// revoked while the turn is waiting for the owner, and an approval must
-	// not outlive the permission it was granted under.
-	fresh, err := s.checkGate(ctx, connID, project, claimed.PermissionKey, claimed.Action)
-	if err != nil {
-		_ = s.store.FailExecution(ctx, claimed.ID, "the permission was withdrawn before the change ran")
-		s.auditRisk(ctx, connID, project, req.Action, req.PermKey, req.Risk,
-			"permission withdrawn", "denied", a.ID)
+	case errors.Is(err, errPermissionWithdrawn):
 		return jsonResult(map[string]any{
 			"status": "denied", "tool": req.Action, "request_id": a.ID,
 			"message":   "The permission for this workspace was withdrawn before the change could run.",
 			"next_step": "Ask the owner to grant it again, then call the tool once more.",
 		}, true), nil
-	}
-	res, err := run(ctx, s, connID, project, fresh, *claimed)
-	if err != nil {
-		_ = s.store.FailExecution(ctx, claimed.ID, safeErrorText(err))
-		s.auditRisk(ctx, connID, project, req.Action, req.PermKey, req.Risk, "execution failed", "error", a.ID)
-		return toolError(req.Action, err), nil
-	}
-	// An action that reports IsError did not make the change. Recording it as
-	// executed would tell the model the opposite of what happened.
-	if res != nil && res.IsError {
-		reason := "the change could not be carried out"
-		if len(res.Content) > 0 {
-			if tc, ok := res.Content[0].(*mcp.TextContent); ok {
-				reason = tc.Text
-			}
-		}
-		_ = s.store.FailExecution(ctx, claimed.ID, reason)
-		s.auditRisk(ctx, connID, project, req.Action, req.PermKey, req.Risk,
-			"action reported a failure", "error", a.ID)
+	case errors.Is(err, errActionFailed):
 		// The action's own result is returned unchanged: it already says what
 		// went wrong and what to do next.
 		return res, nil
+	case err != nil:
+		return toolError(req.Action, err), nil
+	default:
+		return res, nil
 	}
-	// The result is stored so approval_status can hand it back later.
-	if body, mErr := json.Marshal(res); mErr == nil {
-		_ = s.store.CompleteExecution(ctx, claimed.ID, string(body))
-	}
-	s.auditRisk(ctx, connID, project, req.Action, req.PermKey, req.Risk, "approved and executed", "executed", a.ID)
-	return res, nil
 }
 
 // actionFunc carries out an approved request. The table keeps execution in
@@ -376,9 +348,7 @@ func (s *Server) auditRisk(ctx context.Context, connID, workspaceID, tool, permK
 	if connID == "" {
 		return
 	}
-	if len(argsSummary) > maxAuditSummary {
-		argsSummary = argsSummary[:maxAuditSummary]
-	}
+	argsSummary = util.TruncateUTF8(argsSummary, maxAuditSummary)
 	_ = s.store.Audit(ctx, store.AuditEntry{
 		ConnectionID:  connID,
 		WorkspaceID:   workspaceID,
@@ -391,38 +361,37 @@ func (s *Server) auditRisk(ctx context.Context, connID, workspaceID, tool, permK
 	})
 }
 
-// executeApproved carries out a request the owner approved, claiming it first
-// so it runs at most once.
-//
-// It is shared by the same-turn path and by approval_status: a request whose
-// turn timed out before the decision is executed when the model comes back for
-// it, rather than being reported as approved with nothing done.
-func (s *Server) executeApproved(ctx context.Context, connID string, a store.Approval) (any, error) {
+// runClaimedApproval claims an approved request, re-checks the current policy,
+// executes the action, records the outcome, and returns the tool result and
+// its encoded body (or the failure reason when errActionFailed is returned).
+func (s *Server) runClaimedApproval(ctx context.Context, connID string, a store.Approval) (*mcp.CallToolResult, string, error) {
 	claimed, err := s.store.ClaimApproved(ctx, a.ID)
 	if err != nil {
 		if errors.Is(err, store.ErrAlreadyClaimed) {
-			return nil, nil
+			return nil, "", store.ErrAlreadyClaimed
 		}
-		return nil, err
+		return nil, "", fmt.Errorf("the request could not be claimed: %w", err)
 	}
 	run, ok := s.actions[claimed.Action]
 	if !ok {
 		_ = s.store.FailExecution(ctx, claimed.ID, "no such action in this build")
-		return nil, fmt.Errorf("this build cannot carry out %q", claimed.Action)
+		return nil, "", fmt.Errorf("%w: %q", errUnknownAction, claimed.Action)
 	}
 	// The gate is checked again at execution time: an approval is permission to
 	// make this change, not to act under a grant that has since been revoked.
 	g, err := s.checkGate(ctx, connID, claimed.WorkspaceID, claimed.PermissionKey, claimed.Action)
 	if err != nil {
 		_ = s.store.FailExecution(ctx, claimed.ID, safeErrorText(err))
-		return nil, err
+		s.auditRisk(ctx, connID, claimed.WorkspaceID, claimed.Action, claimed.PermissionKey,
+			claimed.Risk, "permission withdrawn", "denied", claimed.ID)
+		return nil, "", fmt.Errorf("%w: %w", errPermissionWithdrawn, err)
 	}
 	res, err := run(ctx, s, connID, claimed.WorkspaceID, g, *claimed)
 	if err != nil {
 		_ = s.store.FailExecution(ctx, claimed.ID, safeErrorText(err))
 		s.auditRisk(ctx, connID, claimed.WorkspaceID, claimed.Action, claimed.PermissionKey,
 			claimed.Risk, "execution failed", "error", claimed.ID)
-		return nil, err
+		return nil, "", err
 	}
 	// An action reports its own failure through IsError: a save_conflict, a
 	// patch that no longer applies, a git command that exited non-zero. Those
@@ -438,20 +407,40 @@ func (s *Server) executeApproved(ctx context.Context, connID string, a store.App
 		_ = s.store.FailExecution(ctx, claimed.ID, reason)
 		s.auditRisk(ctx, connID, claimed.WorkspaceID, claimed.Action, claimed.PermissionKey,
 			claimed.Risk, "action reported a failure", "error", claimed.ID)
-		return rawJSON(reason), errActionFailed
+		return res, reason, errActionFailed
 	}
 	body, mErr := json.Marshal(res)
 	if mErr != nil {
 		_ = s.store.FailExecution(ctx, claimed.ID, "the result could not be stored")
-		return nil, fmt.Errorf("the result could not be stored: %w", mErr)
+		return nil, "", fmt.Errorf("the result could not be stored: %w", mErr)
 	}
 	if err := s.store.CompleteExecution(ctx, claimed.ID, string(body)); err != nil {
-		return nil, fmt.Errorf("the result could not be recorded: %w", err)
+		return nil, "", fmt.Errorf("the result could not be recorded: %w", err)
 	}
 	s.auditRisk(ctx, connID, claimed.WorkspaceID, claimed.Action, claimed.PermissionKey,
 		claimed.Risk, "approved and executed", "executed", claimed.ID)
-	return rawJSON(string(body)), nil
+	return res, string(body), nil
 }
 
-// errActionFailed reports that an approved action ran but did not succeed.
-var errActionFailed = errors.New("the approved change could not be carried out")
+// executeApproved carries out a request the owner approved when collected
+// later through approval_status.
+func (s *Server) executeApproved(ctx context.Context, connID string, a store.Approval) (any, error) {
+	_, body, err := s.runClaimedApproval(ctx, connID, a)
+	if errors.Is(err, store.ErrAlreadyClaimed) {
+		return nil, nil
+	}
+	if errors.Is(err, errActionFailed) {
+		return rawJSON(body), errActionFailed
+	}
+	if err != nil {
+		return nil, err
+	}
+	return rawJSON(body), nil
+}
+
+var (
+	// errActionFailed reports that an approved action ran but did not succeed.
+	errActionFailed        = errors.New("the approved change could not be carried out")
+	errUnknownAction       = errors.New("this build cannot carry out that action")
+	errPermissionWithdrawn = errors.New("the permission was withdrawn before the change ran")
+)

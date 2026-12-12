@@ -169,6 +169,59 @@ func (s *Store) CountPendingForConnection(ctx context.Context, connectionID stri
 // error.
 var ErrApprovalNotPending = errors.New("approval is no longer pending")
 
+// SubscribeApproval returns a channel that is signalled when the approval
+// request with id is decided or invalidated, along with an unsubscribe
+// function that must be called when the waiter stops listening.
+func (s *Store) SubscribeApproval(id string) (<-chan struct{}, func()) {
+	ch := make(chan struct{}, 1)
+	s.approvalMu.Lock()
+	if s.approvalWaiters == nil {
+		s.approvalWaiters = make(map[string][]chan struct{})
+	}
+	s.approvalWaiters[id] = append(s.approvalWaiters[id], ch)
+	s.approvalMu.Unlock()
+	return ch, func() {
+		s.approvalMu.Lock()
+		defer s.approvalMu.Unlock()
+		list := s.approvalWaiters[id]
+		for i, c := range list {
+			if c == ch {
+				list = append(list[:i], list[i+1:]...)
+				break
+			}
+		}
+		if len(list) == 0 {
+			delete(s.approvalWaiters, id)
+		} else {
+			s.approvalWaiters[id] = list
+		}
+	}
+}
+
+func (s *Store) notifyApproval(id string) {
+	s.approvalMu.Lock()
+	for _, ch := range s.approvalWaiters[id] {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+	s.approvalMu.Unlock()
+}
+
+func (s *Store) notifyAllApprovals() {
+	s.approvalMu.Lock()
+	for _, list := range s.approvalWaiters {
+		for _, ch := range list {
+			select {
+			case ch <- struct{}{}:
+			default:
+			}
+		}
+	}
+	s.approvalMu.Unlock()
+}
+
 // DecideApproval records a decision and stores the result the tool produced.
 //
 // The status moves from pending to the decision in one statement, so two
@@ -209,7 +262,11 @@ func (s *Store) DecideApproval(ctx context.Context, id, decision, result string,
 			ApprovalStale, now(), id); err != nil {
 			return err
 		}
-		return tx.Commit()
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+		s.notifyApproval(id)
+		return nil
 	}
 
 	res, err := tx.ExecContext(ctx, `
@@ -222,7 +279,11 @@ func (s *Store) DecideApproval(ctx context.Context, id, decision, result string,
 	if n, _ := res.RowsAffected(); n == 0 {
 		return ErrApprovalNotPending
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.notifyApproval(id)
+	return nil
 }
 
 // ErrAlreadyClaimed means another caller took this request to execute.
@@ -315,6 +376,9 @@ func (s *Store) MarkStaleExcept(ctx context.Context, connectionID, workspaceID, 
 		  AND status IN (?, ?) AND id <> ?`,
 		ApprovalStale, now(), connectionID, workspaceID, permKey,
 		staleStatuses[0], staleStatuses[1], exceptID)
+	if err == nil {
+		s.notifyAllApprovals()
+	}
 	return err
 }
 
@@ -327,6 +391,9 @@ func (s *Store) MarkStaleForWorkspace(ctx context.Context, connectionID, workspa
 		WHERE connection_id = ? AND workspace_id = ? AND status IN (?, ?)`,
 		ApprovalStale, now(), connectionID, workspaceID,
 		staleStatuses[0], staleStatuses[1])
+	if err == nil {
+		s.notifyAllApprovals()
+	}
 	return err
 }
 
@@ -341,6 +408,9 @@ func (s *Store) MarkStaleForWorkspaceKey(ctx context.Context, workspaceID, permK
 		UPDATE approvals SET status = ?, decided_at = ?
 		WHERE workspace_id = ? AND permission_key = ? AND status IN (?, ?)`,
 		ApprovalStale, now(), workspaceID, permKey, staleStatuses[0], staleStatuses[1])
+	if err == nil {
+		s.notifyAllApprovals()
+	}
 	return err
 }
 
@@ -351,6 +421,9 @@ func (s *Store) MarkStaleForConnection(ctx context.Context, connectionID string)
 		UPDATE approvals SET status = ?, decided_at = ?
 		WHERE connection_id = ? AND status IN (?, ?)`,
 		ApprovalStale, now(), connectionID, staleStatuses[0], staleStatuses[1])
+	if err == nil {
+		s.notifyAllApprovals()
+	}
 	return err
 }
 

@@ -333,6 +333,66 @@ func TestApplyPatchCannotCreateAFile(t *testing.T) {
 	}
 }
 
+func TestApplyPatchToleratesWrongHunkCounts(t *testing.T) {
+	h, _ := newWriteHarness(t)
+	grantPerm(t, h, "conn1", store.PermRead, store.DecisionAllow)
+	grantPerm(t, h, "conn1", store.PermWrite, store.DecisionAllow)
+
+	target := filepath.Join(h.root, "src", "main.go")
+	// Header declares 99 lines, actual hunk has 3 old / 3 new lines.
+	patch := "@@ -1,99 +1,99 @@\n package main\n \n-func main() {}\n+func main() { println(\"ok\") }\n"
+	res := call(t, h.client, "apply_patch", map[string]any{
+		"project": "proj", "path": "src/main.go", "patch": patch,
+	})
+	if res.IsError {
+		t.Fatalf("apply_patch with wrong hunk counts failed: %s", payloadText(res))
+	}
+	if !strings.Contains(mustRead(t, target), "println(\"ok\")") {
+		t.Fatal("expected patched content")
+	}
+}
+
+func TestApplyPatchRelocatesWhenLineNumberDriftsUniquely(t *testing.T) {
+	h, _ := newWriteHarness(t)
+	grantPerm(t, h, "conn1", store.PermRead, store.DecisionAllow)
+	grantPerm(t, h, "conn1", store.PermWrite, store.DecisionAllow)
+
+	target := filepath.Join(h.root, "src", "main.go")
+	// Context is at line 1, but header says line 50.
+	patch := "@@ -50,3 +50,3 @@\n package main\n \n-func main() {}\n+func main() { println(\"moved\") }\n"
+	res := call(t, h.client, "apply_patch", map[string]any{
+		"project": "proj", "path": "src/main.go", "patch": patch,
+	})
+	if res.IsError {
+		t.Fatalf("apply_patch unique relocation failed: %s", payloadText(res))
+	}
+	if !strings.Contains(mustRead(t, target), "println(\"moved\")") {
+		t.Fatal("expected relocated patch content")
+	}
+}
+
+func TestApplyPatchPreservesCRLF(t *testing.T) {
+	h, _ := newWriteHarness(t)
+	grantPerm(t, h, "conn1", store.PermRead, store.DecisionAllow)
+	grantPerm(t, h, "conn1", store.PermWrite, store.DecisionAllow)
+
+	target := filepath.Join(h.root, "crlf.txt")
+	if err := os.WriteFile(target, []byte("one\r\ntwo\r\nthree\r\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	patch := "@@ -1,3 +1,3 @@\n one\n-two\n+TWO\n three\n"
+	res := call(t, h.client, "apply_patch", map[string]any{
+		"project": "proj", "path": "crlf.txt", "patch": patch,
+	})
+	if res.IsError {
+		t.Fatalf("apply_patch CRLF failed: %s", payloadText(res))
+	}
+	got := mustRead(t, target)
+	if got != "one\r\nTWO\r\nthree\r\n" {
+		t.Fatalf("expected CRLF preserved, got %q", got)
+	}
+}
+
 // -------------------------------------------------------------------- delete
 
 // A deletion moves the file to the trash, so it can be restored.

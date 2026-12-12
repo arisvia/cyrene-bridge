@@ -6,10 +6,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/arisvia/cyrene-bridge/internal/store"
+	"github.com/arisvia/cyrene-bridge/internal/util"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -236,6 +238,12 @@ func (g *loopGuard) auditAllowed(connID, tool string) bool {
 func (g *loopGuard) forget(connID string) {
 	g.mu.Lock()
 	delete(g.entries, connID)
+	prefix := connID + "\x00"
+	for k := range g.lastAudit {
+		if strings.HasPrefix(k, prefix) {
+			delete(g.lastAudit, k)
+		}
+	}
 	g.mu.Unlock()
 }
 
@@ -301,10 +309,7 @@ func (g *loopGuard) middleware(s *Server) mcp.Middleware {
 			// audit summary is. A name that is not a tool this build registers
 			// is not a tool at all, and recording it verbatim would put a
 			// megabyte of client text in the log.
-			name := params.Name
-			if len(name) > maxAuditSummary {
-				name = name[:maxAuditSummary]
-			}
+			name := util.TruncateUTF8(params.Name, maxAuditSummary)
 			// One row per refusal would let a client that keeps repeating a call
 			// write audit rows at its own request rate. The refusal still
 			// happens every time; only the record is coalesced.
@@ -319,11 +324,11 @@ func (g *loopGuard) middleware(s *Server) mcp.Middleware {
 			if s.events != nil {
 				s.events.Publish("loop_detected", map[string]any{
 					"connection_id": connID,
-					"tool":          params.Name,
+					"tool":          name,
 					"repeats":       repeats,
 				})
 			}
-			return loopRefusal(params.Name, repeats), nil
+			return loopRefusal(name, repeats), nil
 		}
 	}
 }

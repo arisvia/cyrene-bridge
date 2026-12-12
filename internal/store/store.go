@@ -13,8 +13,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/arisvia/cyrene-bridge/internal/util"
 	_ "modernc.org/sqlite" // pure-Go driver, no CGO
 )
 
@@ -23,7 +25,9 @@ var ErrNotFound = errors.New("not found")
 
 // Store is a handle on the state database.
 type Store struct {
-	db *sql.DB
+	db              *sql.DB
+	approvalMu      sync.Mutex
+	approvalWaiters map[string][]chan struct{}
 }
 
 // Open creates the state directory if needed, opens the database and applies
@@ -34,7 +38,7 @@ func Open(ctx context.Context, dataDir string) (*Store, error) {
 	}
 	// 0o700 means nothing on Windows, and a permissive umask can widen it on
 	// POSIX. The directory holds token hashes, policies and the panel secrets.
-	if err := restrictToCurrentUser(dataDir); err != nil {
+	if err := util.RestrictToCurrentUser(dataDir); err != nil {
 		return nil, fmt.Errorf("secure data dir: %w", err)
 	}
 	path := filepath.Join(dataDir, "data.sqlite")
@@ -65,7 +69,7 @@ func Open(ctx context.Context, dataDir string) (*Store, error) {
 		if _, err := os.Stat(f); err != nil {
 			continue
 		}
-		if err := restrictToCurrentUser(f); err != nil {
+		if err := util.RestrictToCurrentUser(f); err != nil {
 			db.Close()
 			return nil, fmt.Errorf("secure %s: %w", filepath.Base(f), err)
 		}
@@ -233,6 +237,14 @@ CREATE TABLE IF NOT EXISTS trash (
     orig_path    TEXT NOT NULL,
     trash_path   TEXT NOT NULL,
     deleted_at   INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS env_vars (
+    scope      TEXT NOT NULL DEFAULT '',
+    key        TEXT NOT NULL,
+    value      TEXT NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (scope, key)
 );
 `
 
@@ -953,7 +965,11 @@ func (s *Store) RevokeConnection(ctx context.Context, connectionID string) error
 		connectionID); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.notifyAllApprovals()
+	return nil
 }
 
 // RevokeClient removes everything tied to a client id (RFC 7009 style),
@@ -1006,7 +1022,11 @@ func (s *Store) RevokeClient(ctx context.Context, clientID string) error {
 			return err
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.notifyAllApprovals()
+	return nil
 }
 
 // ----------------------------------------------------------------- clients

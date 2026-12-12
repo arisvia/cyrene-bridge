@@ -273,7 +273,7 @@ func (s *Server) startJob(ctx context.Context, opts startOptions) (*runningJob, 
 
 	tree, err := proc.Start(opts.Argv, proc.Options{
 		Dir: opts.Dir,
-		Env: minimalCommandEnv(),
+		Env: s.commandEnv(ctx, opts.Project),
 		// File handles, not writers: a pipe would make the wait depend on
 		// every descendant closing it (see internal/proc Options).
 		Stdout: out.File(),
@@ -503,6 +503,8 @@ func (s *Server) buildJobReport(j *runningJob, tailBytes int64) jobReport {
 	stdoutPath, stderrPath := runLogPaths(s.cfg.DataDir, j.id)
 	out, outSize, _ := readTail(stdoutPath, tailBytes)
 	errText, errSize, _ := readTail(stderrPath, tailBytes)
+	out = s.redactOutput(context.Background(), out)
+	errText = s.redactOutput(context.Background(), errText)
 
 	rep := jobReport{
 		JobID:     j.id,
@@ -560,6 +562,8 @@ func (s *Server) buildStoredJobReport(j store.Job, tailBytes int64) jobReport {
 	stdoutPath, stderrPath := runLogPaths(s.cfg.DataDir, j.ID)
 	out, outSize, _ := readTail(stdoutPath, tailBytes)
 	errText, errSize, _ := readTail(stderrPath, tailBytes)
+	out = s.redactOutput(context.Background(), out)
+	errText = s.redactOutput(context.Background(), errText)
 
 	status := j.Status
 	if status == store.JobRunning {
@@ -646,6 +650,35 @@ func minimalCommandEnv() []string {
 	return env
 }
 
+// commandEnv builds the subprocess environment for a workspace by combining
+// minimalCommandEnv with any owner-configured environment variables.
+func (s *Server) commandEnv(ctx context.Context, workspaceID string) []string {
+	env := minimalCommandEnv()
+	if s.store == nil {
+		return env
+	}
+	vars, err := s.store.ResolveEnvVars(ctx, workspaceID)
+	if err != nil || len(vars) == 0 {
+		return env
+	}
+	for _, ev := range vars {
+		env = append(env, ev.Key+"="+ev.Value)
+	}
+	return env
+}
+
+// redactOutput scrubs any owner-configured secret values from command output.
+func (s *Server) redactOutput(ctx context.Context, text string) string {
+	if text == "" || s.store == nil {
+		return text
+	}
+	secrets, err := s.store.AllSecretValues(ctx)
+	if err != nil || len(secrets) == 0 {
+		return text
+	}
+	return store.RedactText(text, secrets)
+}
+
 // safePath is the bridge's PATH with relative entries removed.
 //
 // A relative entry resolves against the working directory, and the working
@@ -727,6 +760,8 @@ func (s *Server) JobLogTail(id string, tailBytes int64) (stdout, stderr string, 
 	if err != nil {
 		return "", "", 0, 0, err
 	}
+	out = s.redactOutput(context.Background(), out)
+	errText = s.redactOutput(context.Background(), errText)
 	return out, errText, outSize, errSize, nil
 }
 
