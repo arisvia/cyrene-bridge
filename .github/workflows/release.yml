@@ -1,0 +1,89 @@
+name: Release & Multi-Arch Packaging
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  build-and-release:
+    name: Build Multi-Arch Binaries, Extension & GitHub Release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: '1.27'
+          check-latest: true
+          cache: true
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      - name: Verify Extension
+        run: |
+          node --check extension/background.js
+          node --check extension/content.js
+          node --check extension/sidepanel.js
+          node -e 'JSON.parse(require("fs").readFileSync("extension/manifest.json", "utf8"))'
+
+      - name: Run Go Formatter, Vet & Tests
+        run: |
+          unformatted="$(gofmt -l . | grep -v '^\.cache' || true)"
+          if [ -n "$unformatted" ]; then
+            echo "Unformatted Go code found:"
+            echo "$unformatted"
+            exit 1
+          fi
+          go vet ./...
+          go test -race -count=1 ./...
+
+      - name: Build Multi-Arch Binaries & Package Extension
+        run: |
+          mkdir -p dist
+          VERSION="${GITHUB_REF_NAME}"
+          LDFLAGS="-s -w -X main.version=${VERSION}"
+
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="${LDFLAGS}" -o dist/cyrene-bridge-linux-amd64 ./cmd/bridge
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="${LDFLAGS}" -o dist/cyrene-bridge-linux-arm64 ./cmd/bridge
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -ldflags="${LDFLAGS}" -o dist/cyrene-bridge-darwin-arm64 ./cmd/bridge
+          CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -ldflags="${LDFLAGS}" -o dist/cyrene-bridge-darwin-amd64 ./cmd/bridge
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -ldflags="${LDFLAGS}" -o dist/cyrene-bridge-windows-amd64.exe ./cmd/bridge
+          CGO_ENABLED=0 GOOS=windows GOARCH=arm64 go build -ldflags="${LDFLAGS}" -o dist/cyrene-bridge-windows-arm64.exe ./cmd/bridge
+
+          (cd extension && zip -rq "../dist/cyrene-bridge-extension-${VERSION}.zip" .)
+
+          EXPECTED=7
+          ACTUAL=$(find dist -maxdepth 1 -type f | wc -l)
+          if [ "${ACTUAL}" -ne "${EXPECTED}" ]; then
+            echo "Error: expected ${EXPECTED} release assets, found ${ACTUAL}"
+            ls -la dist
+            exit 1
+          fi
+
+      - name: Generate Checksums and Release Notes
+        run: |
+          cd dist && sha256sum * > checksums.txt && cd ..
+          VERSION_NUM="${GITHUB_REF_NAME#v}"
+          awk -v ver="${VERSION_NUM}" '
+            index($0, "## [" ver "]") == 1 { flag=1; print; next }
+            index($0, "## [") == 1 && flag { flag=0; exit }
+            flag { print }
+          ' CHANGELOG.md > RELEASE_NOTES.md
+          if [ ! -s RELEASE_NOTES.md ]; then
+            echo "Error: Release notes for ${GITHUB_REF_NAME} not found or empty in CHANGELOG.md"
+            exit 1
+          fi
+
+      - name: Create GitHub Release and Upload Assets
+        uses: softprops/action-gh-release@v3
+        with:
+          files: dist/*
+          body_path: RELEASE_NOTES.md

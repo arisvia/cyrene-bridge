@@ -1,14 +1,10 @@
 name: CI
 
-# The repository has no remote yet, so this workflow runs when one is added.
-# It is the same set of checks AGENTS.md asks for before a commit, plus the
-# two cross-platform builds that catch a platform-specific file that only
-# compiles on the machine it was written on.
-
 on:
   push:
     branches: [main]
   pull_request:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -16,23 +12,38 @@ permissions:
 
 jobs:
   check:
-    name: gofmt, vet, race
+    name: gofmt, vet, race & extension
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version: '1.27'
           check-latest: true
           cache: true
 
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      - name: Extension syntax & manifest check
+        run: |
+          node --check extension/background.js
+          node --check extension/content.js
+          node --check extension/sidepanel.js
+          node -e '
+            const fs = require("fs");
+            const m = JSON.parse(fs.readFileSync("extension/manifest.json", "utf8"));
+            if (m.manifest_version !== 3 || !m.version) {
+              throw new Error("Invalid extension/manifest.json");
+            }
+            console.log("manifest ok:", m.name, m.version);
+          '
+
       - name: Dependencies
         run: go mod download
 
-      # gofmt -l prints the files it would change; an empty output is a pass.
-      # The step fails on any output at all, which is what a format check has
-      # to do: a listing nobody reads is not a check.
       - name: gofmt
         run: |
           unformatted="$(gofmt -l . | grep -v '^\.cache' || true)"
@@ -46,15 +57,9 @@ jobs:
       - name: vet
         run: go vet ./...
 
-      # -count=1 disables the test cache. A cached result says a previous run
-      # passed, not that the current tree does, and a cache hit after a
-      # behaviour change is exactly the case this job exists to catch.
       - name: test -race
         run: go test -race -count=1 ./...
 
-      # go mod tidy must be a no-op. A dependency that was added by hand and
-      # never tidied builds here and fails on the owner's machine, which is
-      # the wrong place to find out.
       - name: go mod tidy is a no-op
         run: |
           cp go.mod /tmp/go.mod.before
@@ -75,17 +80,16 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # The bridge runs on Windows, and the process-tree code is
-          # Windows-only. A file with the wrong build tag, or a symbol that
-          # exists only on one platform, compiles here rather than on the
-          # owner's machine.
           - { goos: windows, goarch: amd64 }
+          - { goos: windows, goarch: arm64 }
           - { goos: linux, goarch: amd64 }
+          - { goos: linux, goarch: arm64 }
           - { goos: darwin, goarch: arm64 }
+          - { goos: darwin, goarch: amd64 }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version: '1.27'
           check-latest: true
@@ -105,27 +109,21 @@ jobs:
     name: self-test against a running bridge
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version: '1.27'
           check-latest: true
           cache: true
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
-          node-version: '22'
+          node-version: 24
 
       - name: Dependencies
         run: go mod download
 
-      # The self-test drives the real OAuth + MCP handshake, which is the
-      # regression baseline for every milestone. It needs a running bridge, a
-      # panel password and a workspace directory, so it starts one here.
-      #
-      # -no-notify: a CI runner has no desktop session, and the notifier's
-      # failure path is already covered by its own tests.
       - name: start the bridge
         run: |
           mkdir -p .cache/ci/state .cache/ci/proj
@@ -158,8 +156,6 @@ jobs:
           SELFTEST_DB: ${{ github.workspace }}/.cache/ci/state/data.sqlite
         run: node scripts/m1-selftest.mjs http://127.0.0.1:20145
 
-      # The log is kept even when the test passed: a self-test that passes
-      # with the bridge logging errors is worth looking at.
       - name: bridge log
         if: always()
         run: cat .cache/ci/bridge.log
