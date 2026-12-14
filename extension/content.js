@@ -1047,6 +1047,16 @@
       background: rgba(255, 255, 255, 0.85);
       color: #334155;
     }
+    .island-layer.light-theme .stack-mini-btn.ok:hover {
+      background: rgba(16, 185, 129, 0.18);
+      border-color: rgba(5, 150, 105, 0.45);
+      color: #047857;
+    }
+    .island-layer.light-theme .stack-mini-btn.no:hover {
+      background: rgba(239, 68, 68, 0.16);
+      border-color: rgba(220, 38, 38, 0.42);
+      color: #b91c1c;
+    }
     .island-layer.light-theme .icon-btn {
       background: rgba(15, 23, 42, 0.05);
       border-color: rgba(15, 23, 42, 0.1);
