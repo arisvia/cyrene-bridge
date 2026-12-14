@@ -591,3 +591,151 @@ func IsPathLike(word string) bool {
 	// A separator or a drive letter means a particular file, not a lookup.
 	return strings.ContainsAny(word, `/\`) || (len(word) > 1 && word[1] == ':')
 }
+
+// IsGitPush reports whether a command invokes `git push` (including forms with
+// global git flags before `push`, such as `git -C repo push`).
+func IsGitPush(command string) bool {
+	trimmed := strings.TrimSpace(command)
+	if trimmed == "" || strings.ContainsRune(trimmed, 0) {
+		return false
+	}
+	if !strings.EqualFold(firstWord(trimmed), "git") {
+		return false
+	}
+	tokens, ok := splitTokens(trimmed)
+	if !ok || len(tokens) < 2 {
+		return false
+	}
+	for _, tok := range tokens[1:] {
+		if strings.EqualFold(tok, "push") {
+			return true
+		}
+	}
+	return false
+}
+
+// IsSafeAgentBranchPush reports whether a command is a strictly bounded
+// `git push` to an `agent/*` branch (Scheme A unattended workflow).
+//
+// It refuses compound shell markers, force/delete/tag/mirror/all flags, URL
+// remotes, and any target ref that does not resolve to `agent/<name>`.
+func IsSafeAgentBranchPush(command string) bool {
+	trimmed := strings.TrimSpace(command)
+	if trimmed == "" || strings.ContainsRune(trimmed, 0) {
+		return false
+	}
+	for _, m := range compoundMarkers {
+		if strings.Contains(trimmed, m) {
+			return false
+		}
+	}
+	if IsPathLike(leadingWord(trimmed)) || !strings.EqualFold(firstWord(trimmed), "git") {
+		return false
+	}
+	tokens, ok := splitTokens(trimmed)
+	if !ok || len(tokens) < 4 || !strings.EqualFold(tokens[1], "push") {
+		return false
+	}
+	var pos []string
+	for _, tok := range tokens[2:] {
+		if strings.HasPrefix(tok, "-") {
+			// Only allow upstream-tracking flags; reject force, delete, tags, etc.
+			if tok == "-u" || tok == "--set-upstream" {
+				continue
+			}
+			return false
+		}
+		pos = append(pos, tok)
+	}
+	if len(pos) != 2 {
+		return false
+	}
+	remote, refspec := pos[0], pos[1]
+	if !isSafeRemoteName(remote) {
+		return false
+	}
+	if strings.HasPrefix(refspec, "+") || strings.HasPrefix(refspec, ":") {
+		return false
+	}
+	dst := refspec
+	if i := strings.IndexByte(refspec, ':'); i >= 0 {
+		src := refspec[:i]
+		dst = refspec[i+1:]
+		if src == "" || dst == "" || strings.HasPrefix(src, "+") || !isValidRefPart(src) {
+			return false
+		}
+	}
+	dst = strings.TrimPrefix(dst, "refs/heads/")
+	if !strings.HasPrefix(dst, "agent/") || len(dst) <= len("agent/") {
+		return false
+	}
+	return isValidRefPart(dst)
+}
+
+func isSafeRemoteName(s string) bool {
+	if s == "" || strings.Contains(s, "..") {
+		return false
+	}
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func isValidRefPart(s string) bool {
+	if s == "" || strings.HasPrefix(s, "/") || strings.HasSuffix(s, "/") ||
+		strings.HasPrefix(s, ".") || strings.HasSuffix(s, ".") ||
+		strings.Contains(s, "..") || strings.Contains(s, "//") || strings.Contains(s, "@{") {
+		return false
+	}
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') ||
+			r == '-' || r == '_' || r == '.' || r == '/' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func splitTokens(s string) ([]string, bool) {
+	var out []string
+	var cur strings.Builder
+	inTok := false
+	var quote byte
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if quote != 0 {
+			if c == quote {
+				quote = 0
+				continue
+			}
+			cur.WriteByte(c)
+			continue
+		}
+		switch c {
+		case '"', '\'':
+			quote = c
+			inTok = true
+		case ' ', '\t', '\r', '\n', '\v', '\f':
+			if inTok {
+				out = append(out, cur.String())
+				cur.Reset()
+				inTok = false
+			}
+		default:
+			cur.WriteByte(c)
+			inTok = true
+		}
+	}
+	if quote != 0 {
+		return nil, false
+	}
+	if inTok {
+		out = append(out, cur.String())
+	}
+	return out, true
+}

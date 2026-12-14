@@ -277,6 +277,11 @@
       flex-shrink: 0;
     }
     .sota-pill.active { display: inline-flex; }
+    .sota-pill.unattended {
+      color: #fef3c7;
+      background: linear-gradient(135deg, rgba(245, 158, 11, 0.58), rgba(217, 119, 6, 0.52));
+      border-color: rgba(251, 191, 36, 0.62);
+    }
 
     .pill-sub {
       font-size: 11px;
@@ -1761,6 +1766,8 @@
       busy: busyId,
       stack: approvalsExpandedAll,
       sota: Boolean(st.status?.sota_mode),
+      mode: st.status?.execution_mode || "",
+      until: Number(st.status?.unattended_until || 0),
       aprs: approvals.map((x) => [x.id, x.action, x.risk, x.command, x.diff]),
       jobs: runningJobs.map((j) => [j.id, j.command]),
       ws: (st.status?.workspaces || []).map((w) => [
@@ -1904,9 +1911,24 @@
       )
       .join("");
 
+    const execMode = st.status?.execution_mode || (st.status?.sota_mode ? "sota" : "standard");
+    const unattendedLeft = (() => {
+      const u = Number(st.status?.unattended_until || 0);
+      if (execMode !== "unattended" || !u) return "";
+      const sec = Math.max(0, Math.floor(u - Date.now() / 1000));
+      const h = Math.floor(sec / 3600);
+      const m = Math.floor((sec % 3600) / 60);
+      return h > 0 ? `${h}h${String(m).padStart(2, "0")}m` : `${m}m`;
+    })();
+    const modeIdleBadge =
+      execMode === "unattended"
+        ? `<span class="inline-row" style="color:#fcd34d;">${SVG_ICO.zap}<span>无人值守运行中${unattendedLeft ? ` · 剩余 ${unattendedLeft}` : ""}</span></span>`
+        : execMode === "sota"
+        ? `<span class="inline-row" style="color:#a5b4fc;">${SVG_ICO.zap}<span>SOTA 自治模式运行中</span></span>`
+        : `<span>当前没有待审批请求或运行中命令</span>`;
     const emptyHint =
       !approvals.length && !runningJobs.length
-        ? `<div class="idle-hint">${st.status?.sota_mode ? `<span class="inline-row" style="color:#a5b4fc;">${SVG_ICO.zap}<span>SOTA 自治模式运行中</span></span>` : `<span>当前没有待审批请求或运行中命令</span>`}<span>${st.status?.workspaces?.length || 0} 个工作区就绪</span></div>`
+        ? `<div class="idle-hint">${modeIdleBadge}<span>${st.status?.workspaces?.length || 0} 个工作区就绪</span></div>`
         : "";
 
     const workspaces = st.status?.workspaces || [];
@@ -1971,7 +1993,8 @@
     const firstApproval = approvals[0] || null;
     const act = currentState.activity;
     const hasLiveActivity = Boolean(act && act.active && Date.now() - act.ts < 12000);
-    const sotaOn = Boolean(currentState.status?.sota_mode);
+    const execMode = currentState.status?.execution_mode || (currentState.status?.sota_mode ? "sota" : "standard");
+    const sotaOn = execMode === "sota" || execMode === "unattended";
 
     if (firstApproval && manualCollapseForId !== firstApproval.id) {
       expanded = true;
@@ -2031,6 +2054,18 @@
     statusDot.className = `dot ${dotClass}`;
     eqBars.classList.toggle("active", showEq);
     sotaPill.classList.toggle("active", sotaOn && currentState.authenticated);
+    sotaPill.classList.toggle("unattended", execMode === "unattended" && currentState.authenticated);
+    if (execMode === "unattended") {
+      const u = Number(currentState.status?.unattended_until || 0);
+      const sec = u ? Math.max(0, Math.floor(u - Date.now() / 1000)) : 0;
+      const h = Math.floor(sec / 3600);
+      const m = Math.floor((sec % 3600) / 60);
+      sotaPill.textContent = u ? `无人值守 · ${h > 0 ? `${h}h${String(m).padStart(2, "0")}m` : `${m}m`}` : "无人值守";
+      sotaPill.title = "无人值守模式已开启（临时分支方案 A）";
+    } else {
+      sotaPill.textContent = "SOTA";
+      sotaPill.title = "SOTA 自治模式已开启";
+    }
     pillTitle.textContent = title;
     pillSub.textContent = sub;
     btnFold.textContent = expanded ? "收起" : "展开";

@@ -173,7 +173,13 @@ function renderState() {
     chipLabel.textContent = "待登录";
   } else {
     chip.classList.add("ok");
-    chipLabel.textContent = appState.status?.sota_mode ? "已连接 · SOTA" : "已连接";
+    const execMode = getExecutionMode(appState.status);
+    chipLabel.textContent =
+      execMode === "unattended"
+        ? "已连接 · 无人值守"
+        : execMode === "sota"
+        ? "已连接 · SOTA"
+        : "已连接";
   }
 
   document.getElementById("btn-logout").classList.toggle("hidden", !appState.authenticated);
@@ -199,13 +205,8 @@ function renderState() {
   jobBadge.textContent = String(runningCount);
   jobBadge.classList.toggle("hidden", runningCount === 0);
 
-  // SOTA autonomous mode toggle sync
-  const sotaOn = Boolean(appState.status?.sota_mode);
-  document.getElementById("chk-sota").checked = sotaOn;
-  document.getElementById("sota-card").classList.toggle("active", sotaOn);
-  const sotaBadge = document.getElementById("sota-badge");
-  sotaBadge.innerHTML = `${ICO.zap}<span>自治中</span>`;
-  sotaBadge.className = `pill-badge ok${sotaOn ? "" : " hidden"}`;
+  // Execution mode card sync (standard / sota / unattended)
+  renderExecutionMode(appState.status);
 
   renderApprovals(approvals);
   renderPairing(appState.status);
@@ -1047,15 +1048,117 @@ document.getElementById("btn-save-url").addEventListener("click", () => {
   });
 });
 
-document.getElementById("chk-sota").addEventListener("change", async (e) => {
-  const enabled = e.target.checked;
+let selectedUnattendedTTL = 240;
+let unattendedTimer = null;
+
+function getExecutionMode(status) {
+  if (status?.execution_mode) return status.execution_mode;
+  return status?.sota_mode ? "sota" : "standard";
+}
+
+function formatRemaining(untilUnix) {
+  const left = Math.max(0, Math.floor(Number(untilUnix || 0) - Date.now() / 1000));
+  if (left <= 0) return "即将到期";
+  const h = Math.floor(left / 3600);
+  const m = Math.floor((left % 3600) / 60);
+  const s = left % 60;
+  if (h > 0) return `剩余 ${h}h ${String(m).padStart(2, "0")}m`;
+  return `剩余 ${m}m ${String(s).padStart(2, "0")}s`;
+}
+
+function updateUnattendedCountdown() {
+  const el = document.getElementById("unattended-countdown");
+  if (!el) return;
+  const mode = getExecutionMode(appState?.status);
+  const until = Number(appState?.status?.unattended_until || 0);
+  if (mode !== "unattended" || !until) {
+    el.textContent = "";
+    if (unattendedTimer) {
+      clearInterval(unattendedTimer);
+      unattendedTimer = null;
+    }
+    return;
+  }
+  el.textContent = formatRemaining(until);
+  if (until * 1000 <= Date.now()) {
+    rpc({ type: "REFRESH" }).catch(() => {});
+  }
+}
+
+function renderExecutionMode(status) {
+  const mode = getExecutionMode(status);
+  const card = document.getElementById("sota-card");
+  const badge = document.getElementById("sota-badge");
+  const ttlRow = document.getElementById("unattended-ttl-row");
+  const desc = document.getElementById("mode-desc");
+
+  card.classList.toggle("active", mode === "sota");
+  card.classList.toggle("unattended", mode === "unattended");
+
+  document.querySelectorAll("#mode-segment .mode-btn").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.mode === mode);
+  });
+  document.querySelectorAll("#unattended-ttl-row .ttl-chip").forEach((btn) => {
+    btn.classList.toggle("active", Number(btn.dataset.ttl) === selectedUnattendedTTL);
+  });
+
+  if (mode === "unattended") {
+    badge.innerHTML = `${ICO.zap}<span>无人值守</span>`;
+    badge.className = "pill-badge warn";
+    ttlRow.classList.remove("hidden");
+    desc.innerHTML =
+      "自动放行写入、可恢复删除、常规开发命令及 <code>agent/*</code> 分支推送（方案 A）；高危命令、复合管道、强推及主分支推送仍拦截，到期或连续失败自动熔断。";
+    updateUnattendedCountdown();
+    if (!unattendedTimer) {
+      unattendedTimer = setInterval(updateUnattendedCountdown, 1000);
+    }
+  } else if (mode === "sota") {
+    badge.innerHTML = `${ICO.zap}<span>自治中</span>`;
+    badge.className = "pill-badge ok";
+    ttlRow.classList.add("hidden");
+    desc.innerHTML =
+      "自动放行工作区写入与安全构建/测试命令（如 <code>go test</code>、<code>npm test</code>），高危、复合、删除及推送操作仍需确认。";
+    updateUnattendedCountdown();
+  } else {
+    badge.textContent = "标准";
+    badge.className = "pill-badge hidden";
+    ttlRow.classList.add("hidden");
+    desc.textContent = "所有写入、删除、推送与本地命令均需手动审批确认。";
+    updateUnattendedCountdown();
+  }
+}
+
+async function switchExecutionMode(mode, ttlMinutes) {
   try {
-    await rpc({ type: "SET_SOTA_MODE", enabled });
-    showToast(enabled ? "SOTA 自治模式已开启" : "已关闭 SOTA 自治模式");
+    await rpc({
+      type: "SET_EXECUTION_MODE",
+      mode,
+      ttl_minutes: mode === "unattended" ? ttlMinutes || selectedUnattendedTTL : 0,
+    });
+    const label =
+      mode === "unattended"
+        ? `无人值守模式已开启（${Math.round((ttlMinutes || selectedUnattendedTTL) / 60)}h）`
+        : mode === "sota"
+        ? "SOTA 自治模式已开启"
+        : "已切回标准审批模式";
+    showToast(label);
   } catch (err) {
-    e.target.checked = !enabled;
     showToast(`切换失败：${err.message}`);
   }
+}
+
+document.querySelectorAll("#mode-segment .mode-btn").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    const mode = btn.dataset.mode || "standard";
+    switchExecutionMode(mode, selectedUnattendedTTL);
+  });
+});
+
+document.querySelectorAll("#unattended-ttl-row .ttl-chip").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    selectedUnattendedTTL = Number(btn.dataset.ttl) || 240;
+    switchExecutionMode("unattended", selectedUnattendedTTL);
+  });
 });
 
 document.getElementById("login-form").addEventListener("submit", async (e) => {

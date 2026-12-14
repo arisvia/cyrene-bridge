@@ -64,6 +64,13 @@ type SOTAControl interface {
 	SetSOTAMode(enabled bool)
 }
 
+// ModeControl is an optional interface implemented by the MCP layer to manage
+// the 3-tier execution mode (standard / sota / unattended with TTL).
+type ModeControl interface {
+	ExecutionMode() (mode string, untilUnix int64)
+	SetExecutionMode(mode string, ttl time.Duration) (string, int64)
+}
+
 // New returns a panel Server. auth must be non-nil: every route but login
 // requires a session.
 func New(cfg *config.Config, s *store.Store, auth *Auth) *Server {
@@ -122,8 +129,9 @@ func (p *Server) Register(mux *http.ServeMux) {
 	// visible and removable from the same place that granted them.
 	mux.HandleFunc("GET /api/prefixes", p.requireSession(p.handlePrefixes))
 	mux.HandleFunc("POST /api/prefixes/remove", p.requireSession(p.handleRemovePrefix))
-	// SOTA autonomous agent mode toggle.
+	// Execution mode toggles (legacy SOTA boolean + 3-tier standard/sota/unattended).
 	mux.HandleFunc("POST /api/sota", p.requireSession(p.handleSOTAMode))
+	mux.HandleFunc("POST /api/mode", p.requireSession(p.handleExecutionMode))
 	// Git branch & recent commit summary for workspaces.
 	mux.HandleFunc("GET /api/git/summary", p.requireSession(p.handleGitSummary))
 	// Scoped environment variables / secrets (write-only values, masked reads).
@@ -361,8 +369,16 @@ func (p *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	wsWithGit := enrichWorkspacesWithGit(ctx, workspaces)
 
 	sotaEnabled := false
-	if sc, ok := p.jobs.(SOTAControl); ok {
+	execMode := "standard"
+	var unattendedUntil int64
+	if mc, ok := p.jobs.(ModeControl); ok {
+		execMode, unattendedUntil = mc.ExecutionMode()
+		sotaEnabled = execMode == "sota" || execMode == "unattended"
+	} else if sc, ok := p.jobs.(SOTAControl); ok {
 		sotaEnabled = sc.SOTAMode()
+		if sotaEnabled {
+			execMode = "sota"
+		}
 	}
 
 	util.WriteJSON(w, http.StatusOK, map[string]any{
@@ -372,12 +388,14 @@ func (p *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 			"open_until": ps.OpenUntil,
 			"window":     int(p.cfg.PairingWindow.Seconds()),
 		},
-		"pairings":    pairings,
-		"connections": conns,
-		"workspaces":  wsWithGit,
-		"policies":    policies,
-		"sota_mode":   sotaEnabled,
-		"now":         time.Now().Unix(),
+		"pairings":         pairings,
+		"connections":      conns,
+		"workspaces":       wsWithGit,
+		"policies":         policies,
+		"sota_mode":        sotaEnabled,
+		"execution_mode":   execMode,
+		"unattended_until": unattendedUntil,
+		"now":              time.Now().Unix(),
 	})
 }
 
@@ -1041,4 +1059,29 @@ func (p *Server) handleSOTAMode(w http.ResponseWriter, r *http.Request) {
 	sc.SetSOTAMode(body.Enabled)
 	p.events.Publish("sota_mode", map[string]bool{"enabled": body.Enabled})
 	util.WriteJSON(w, http.StatusOK, map[string]any{"enabled": body.Enabled})
+}
+
+func (p *Server) handleExecutionMode(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Mode       string `json:"mode"`
+		TTLMinutes int    `json:"ttl_minutes"`
+	}
+	if !decode(w, r, &body) {
+		return
+	}
+	mc, ok := p.jobs.(ModeControl)
+	if !ok {
+		fail(w, http.StatusServiceUnavailable, "unavailable", "execution mode control is not attached")
+		return
+	}
+	ttl := time.Duration(body.TTLMinutes) * time.Minute
+	mode, until := mc.SetExecutionMode(body.Mode, ttl)
+	sotaEnabled := mode == "sota" || mode == "unattended"
+	payload := map[string]any{
+		"mode":             mode,
+		"sota_mode":        sotaEnabled,
+		"unattended_until": until,
+	}
+	p.events.Publish("execution_mode", payload)
+	util.WriteJSON(w, http.StatusOK, payload)
 }

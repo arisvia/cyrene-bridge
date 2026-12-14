@@ -115,10 +115,15 @@ func (s *Server) checkGate(ctx context.Context, connID, project, permKey, tool s
 	if decision == policy.Deny || p == nil {
 		return nil, errDenied{policy.DenialMessage(connID, project, permKey, tool)}
 	}
-	// SOTA autonomous mode upgrades `ask` to `allow` for workspace edits
-	// (never for `deny`, `delete`, or `push`).
-	if s.SOTAMode() && permKey == store.PermWrite && decision == policy.Ask {
-		decision = policy.Allow
+	// Autonomous mode upgrades `ask` to `allow` for workspace edits (SOTA
+	// and unattended), and for recoverable trash deletes in unattended mode
+	// (never for `deny` or arbitrary `push`).
+	if decision == policy.Ask {
+		if permKey == store.PermWrite && s.SOTAMode() {
+			decision = policy.Allow
+		} else if permKey == store.PermDelete && s.UnattendedMode() {
+			decision = policy.Allow
+		}
 	}
 	ws, err := s.store.GetWorkspace(ctx, project)
 	if err != nil {

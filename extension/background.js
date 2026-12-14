@@ -675,6 +675,20 @@ function handleSSEEvent(eventName, payload) {
       on ? "SOTA 自治模式已开启" : "已切回标准审批模式",
       2800
     );
+  } else if (eventName === "execution_mode") {
+    const mode = payload?.mode || "standard";
+    const reason = String(payload?.reason || "");
+    if (reason === "expired") {
+      setTemporaryMood("thinking", "无人值守已到期，自动切回标准模式", 3600);
+    } else if (reason.startsWith("circuit_breaker")) {
+      setTemporaryMood("context_warn", "无人值守触发熔断保护，已切回标准模式", 4200);
+    } else if (mode === "unattended") {
+      setTemporaryMood("cache_proud", "无人值守模式已开启", 3000);
+    } else if (mode === "sota") {
+      setTemporaryMood("cache_proud", "SOTA 自治模式已开启", 2800);
+    } else {
+      setTemporaryMood("thinking", "已切回标准审批模式", 2600);
+    }
   }
 
   scheduleRefresh(120);
@@ -816,6 +830,26 @@ async function handleMessage(msg, sender) {
         on ? "SOTA 自治模式已开启" : "已切回标准审批模式",
         2800
       );
+      await refreshAll();
+      return res;
+    }
+
+    case "SET_EXECUTION_MODE": {
+      const res = await apiFetch("/api/mode", {
+        method: "POST",
+        body: {
+          mode: msg.mode || "standard",
+          ttl_minutes: Number(msg.ttl_minutes) || 0,
+        },
+      });
+      const mode = res?.mode || "standard";
+      if (mode === "unattended") {
+        setTemporaryMood("cache_proud", "无人值守模式已开启（临时分支方案 A）", 3200);
+      } else if (mode === "sota") {
+        setTemporaryMood("cache_proud", "SOTA 自治模式已开启", 2800);
+      } else {
+        setTemporaryMood("thinking", "已切回标准审批模式", 2400);
+      }
       await refreshAll();
       return res;
     }

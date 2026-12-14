@@ -174,12 +174,26 @@ func (s *Server) handleRunCommand(ctx context.Context, req *mcp.CallToolRequest,
 		}, dir, analysis, started, "prefix"), nil, nil
 	}
 
-	// SOTA autonomous mode auto-runs recognized safe build/test/inspect commands
-	// while keeping high-risk, compound, and unknown commands gated by approval.
+	// SOTA and unattended modes auto-run recognized safe build/test/inspect commands.
 	if s.SOTAMode() && analysis.Level == cmdrisk.LevelSafe {
+		via := "sota"
+		if s.UnattendedMode() {
+			via = "unattended"
+		}
 		return s.runApprovedCommand(ctx, connID, in.Project, runCommandPayload{
 			Command: command, Cwd: in.Cwd, Timeout: in.Timeout, Background: in.Background,
-		}, dir, analysis, started, "sota"), nil, nil
+		}, dir, analysis, started, via), nil, nil
+	}
+
+	// Unattended mode additionally auto-runs Scheme A `agent/*` branch pushes
+	// and non-destructive local unknown commands, while keeping high-risk,
+	// compound shell chains, and non-`agent/*` git pushes gated by approval.
+	if s.UnattendedMode() && analysis.Level != cmdrisk.LevelHigh && analysis.Level != cmdrisk.LevelCompound {
+		if cmdrisk.IsSafeAgentBranchPush(command) || (!cmdrisk.IsGitPush(command) && analysis.Level == cmdrisk.LevelUnknown) {
+			return s.runApprovedCommand(ctx, connID, in.Project, runCommandPayload{
+				Command: command, Cwd: in.Cwd, Timeout: in.Timeout, Background: in.Background,
+			}, dir, analysis, started, "unattended"), nil, nil
+		}
 	}
 
 	if g.decision == policy.Allow {
@@ -285,6 +299,10 @@ func (s *Server) runApprovedCommand(
 	rep := s.waitForeground(ctx, job, window)
 	s.auditCommand(ctx, connID, project, tool, string(analysis.Level),
 		commandSummary(p.Command), rep, via)
+	if via == "unattended" {
+		failed := rep.ExitCode != nil && *rep.ExitCode != 0
+		s.recordUnattendedCommand(failed)
+	}
 	return jsonResult(rep, false)
 }
 
@@ -468,7 +486,9 @@ func (s *Server) handleRunTask(ctx context.Context, req *mcp.CallToolRequest, in
 	// A registered task still needs the owner's decision: it is a command. What
 	// the registry buys is that there is no string to compose and no shell to
 	// read it.
-	if g.decision != policy.Allow && !(s.SOTAMode() && analysis.Level == cmdrisk.LevelSafe) {
+	autoAllowTask := (s.SOTAMode() && analysis.Level == cmdrisk.LevelSafe) ||
+		(s.UnattendedMode() && analysis.Level != cmdrisk.LevelHigh && analysis.Level != cmdrisk.LevelCompound)
+	if g.decision != policy.Allow && !autoAllowTask {
 		res, err := s.requestApproval(ctx, connID, in.Project, g, approvalRequest{
 			Action:  tool,
 			PermKey: store.PermCommand,

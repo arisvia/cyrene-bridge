@@ -10,7 +10,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"strings"
-	"sync/atomic"
+	"sync"
 	"time"
 
 	"github.com/arisvia/cyrene-bridge/internal/config"
@@ -23,6 +23,18 @@ import (
 // 2025-11-25, and including 2026-07-28 would advertise a version that forces
 // stateless behaviour and that the platform rejects (docs/PROTOCOL.md §1).
 var protocolVersions = []string{"2025-11-25", "2025-06-18", "2025-03-26"}
+
+// Execution modes govern how much autonomy the agent has without manual approval.
+const (
+	ModeStandard   = "standard"
+	ModeSOTA       = "sota"
+	ModeUnattended = "unattended"
+
+	DefaultUnattendedTTL  = 4 * time.Hour
+	MaxUnattendedTTL      = 12 * time.Hour
+	MaxUnattendedCommands = 120
+	MaxUnattendedFailures = 6
+)
 
 // Server bundles the MCP server with its dependencies.
 type Server struct {
@@ -48,19 +60,23 @@ type Server struct {
 	// receiving middleware rather than inside the handlers, so a tool added
 	// later is covered without anyone remembering to cover it.
 	loops *loopGuard
-	// sotaMode enables autonomous agent execution for workspace edits and
-	// safe build/test commands while keeping high-risk/compound/destructive
-	// actions gated behind owner approval.
-	sotaMode atomic.Bool
+	// Execution mode state (standard / sota / unattended with TTL & circuit breaker).
+	modeMu               sync.Mutex
+	execMode             string
+	unattendedUntil      time.Time
+	unattendedCmds       int
+	unattendedFailStreak int
+	nowFn                func() time.Time
 }
 
 // New builds the MCP server and registers tools.
 func New(cfg *config.Config, s *store.Store, p *policy.Engine, version string) *Server {
 	srv := &Server{
 		cfg: cfg, store: s, policy: p,
-		actions: map[string]actionFunc{},
-		jobs:    newJobRegistry(),
-		loops:   newLoopGuard(),
+		actions:  map[string]actionFunc{},
+		jobs:     newJobRegistry(),
+		loops:    newLoopGuard(),
+		execMode: ModeStandard,
 	}
 	srv.mcp = mcp.NewServer(
 		&mcp.Implementation{Name: "cyrene-bridge", Title: "Cyrene Bridge", Version: version},
@@ -82,11 +98,138 @@ func (s *Server) SetPublisher(p Publisher) { s.events = p }
 // SetNotifier attaches the desktop notification path.
 func (s *Server) SetNotifier(n Notifier) { s.notifier = n }
 
-// SOTAMode reports whether SOTA autonomous mode is enabled.
-func (s *Server) SOTAMode() bool { return s.sotaMode.Load() }
+func (s *Server) now() time.Time {
+	if s.nowFn != nil {
+		return s.nowFn()
+	}
+	return time.Now()
+}
 
-// SetSOTAMode toggles SOTA autonomous mode at runtime.
-func (s *Server) SetSOTAMode(enabled bool) { s.sotaMode.Store(enabled) }
+// ExecutionMode returns the active execution mode ("standard", "sota", or
+// "unattended") and, for unattended mode, its expiry as a Unix timestamp.
+// An expired unattended window automatically reverts to "standard".
+func (s *Server) ExecutionMode() (string, int64) {
+	s.modeMu.Lock()
+	mode := s.execMode
+	if mode == "" {
+		mode = ModeStandard
+	}
+	expired := false
+	var until int64
+	if mode == ModeUnattended {
+		if !s.unattendedUntil.IsZero() && s.now().After(s.unattendedUntil) {
+			s.execMode = ModeStandard
+			s.unattendedUntil = time.Time{}
+			s.unattendedCmds = 0
+			s.unattendedFailStreak = 0
+			mode = ModeStandard
+			expired = true
+		} else if !s.unattendedUntil.IsZero() {
+			until = s.unattendedUntil.Unix()
+		}
+	}
+	s.modeMu.Unlock()
+	if expired && s.events != nil {
+		s.events.Publish("execution_mode", map[string]any{
+			"mode":             ModeStandard,
+			"sota_mode":        false,
+			"unattended_until": int64(0),
+			"reason":           "expired",
+		})
+	}
+	return mode, until
+}
+
+// SetExecutionMode updates the active execution mode. For ModeUnattended, ttl
+// is clamped to [DefaultUnattendedTTL if <=0, MaxUnattendedTTL].
+func (s *Server) SetExecutionMode(mode string, ttl time.Duration) (string, int64) {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case ModeSOTA:
+		mode = ModeSOTA
+	case ModeUnattended:
+		mode = ModeUnattended
+	default:
+		mode = ModeStandard
+	}
+	s.modeMu.Lock()
+	s.execMode = mode
+	s.unattendedCmds = 0
+	s.unattendedFailStreak = 0
+	var until int64
+	if mode == ModeUnattended {
+		if ttl <= 0 {
+			ttl = DefaultUnattendedTTL
+		}
+		if ttl > MaxUnattendedTTL {
+			ttl = MaxUnattendedTTL
+		}
+		s.unattendedUntil = s.now().Add(ttl)
+		until = s.unattendedUntil.Unix()
+	} else {
+		s.unattendedUntil = time.Time{}
+	}
+	s.modeMu.Unlock()
+	return mode, until
+}
+
+// SOTAMode reports whether SOTA or Unattended autonomous mode is active.
+func (s *Server) SOTAMode() bool {
+	mode, _ := s.ExecutionMode()
+	return mode == ModeSOTA || mode == ModeUnattended
+}
+
+// UnattendedMode reports whether time-boxed Unattended mode is active.
+func (s *Server) UnattendedMode() bool {
+	mode, _ := s.ExecutionMode()
+	return mode == ModeUnattended
+}
+
+// SetSOTAMode toggles SOTA autonomous mode at runtime (backward-compatible).
+func (s *Server) SetSOTAMode(enabled bool) {
+	if enabled {
+		s.SetExecutionMode(ModeSOTA, 0)
+	} else {
+		s.SetExecutionMode(ModeStandard, 0)
+	}
+}
+
+// recordUnattendedCommand tracks unattended command execution and trips the
+// circuit breaker back to standard mode when safety ceilings are reached.
+func (s *Server) recordUnattendedCommand(failed bool) (bool, string) {
+	s.modeMu.Lock()
+	if s.execMode != ModeUnattended {
+		s.modeMu.Unlock()
+		return false, ""
+	}
+	s.unattendedCmds++
+	if failed {
+		s.unattendedFailStreak++
+	} else {
+		s.unattendedFailStreak = 0
+	}
+	reason := ""
+	if s.unattendedFailStreak >= MaxUnattendedFailures {
+		reason = fmt.Sprintf("circuit_breaker: %d consecutive command failures", MaxUnattendedFailures)
+	} else if s.unattendedCmds >= MaxUnattendedCommands {
+		reason = fmt.Sprintf("circuit_breaker: %d unattended command limit reached", MaxUnattendedCommands)
+	}
+	if reason != "" {
+		s.execMode = ModeStandard
+		s.unattendedUntil = time.Time{}
+		s.unattendedCmds = 0
+		s.unattendedFailStreak = 0
+	}
+	s.modeMu.Unlock()
+	if reason != "" && s.events != nil {
+		s.events.Publish("execution_mode", map[string]any{
+			"mode":             ModeStandard,
+			"sota_mode":        false,
+			"unattended_until": int64(0),
+			"reason":           reason,
+		})
+	}
+	return reason != "", reason
+}
 
 // Handler returns the Streamable HTTP handler for /mcp.
 //
@@ -167,10 +310,12 @@ type workspaceReport struct {
 }
 
 type statusReport struct {
-	WorkspaceCount int               `json:"workspace_count"`
-	Workspaces     []workspaceReport `json:"workspaces"`
-	SOTAMode       bool              `json:"sota_mode"`
-	CheckedAt      string            `json:"checked_at"`
+	WorkspaceCount  int               `json:"workspace_count"`
+	Workspaces      []workspaceReport `json:"workspaces"`
+	SOTAMode        bool              `json:"sota_mode"`
+	ExecutionMode   string            `json:"execution_mode"`
+	UnattendedUntil string            `json:"unattended_until,omitempty"`
+	CheckedAt       string            `json:"checked_at"`
 }
 
 // handleWorkspaceStatus lists only the workspaces this connection holds a
@@ -225,11 +370,16 @@ func (s *Server) handleWorkspaceStatus(ctx context.Context, req *mcp.CallToolReq
 		}, true), nil, nil
 	}
 
+	execMode, untilUnix := s.ExecutionMode()
 	report := statusReport{
 		WorkspaceCount: len(granted),
 		Workspaces:     make([]workspaceReport, 0, len(granted)),
-		SOTAMode:       s.SOTAMode(),
+		SOTAMode:       execMode == ModeSOTA || execMode == ModeUnattended,
+		ExecutionMode:  execMode,
 		CheckedAt:      time.Now().UTC().Format(time.RFC3339),
+	}
+	if untilUnix > 0 {
+		report.UnattendedUntil = time.Unix(untilUnix, 0).UTC().Format(time.RFC3339)
 	}
 	for _, g := range granted {
 		ws := g.ws
@@ -334,5 +484,7 @@ Refer to local files with full absolute paths in backticks, for example ` + "`D:
 Call a tool only when the current task needs it, and stop calling tools once the task is done. Do not poll just to watch state change.
 
 When SOTA mode is enabled (sota_mode: true in workspace_status), workspace edits and safe build/test commands run without blocking for manual approval; work autonomously in a tight edit-verify loop (run tests or builds after edits, inspect failures, and fix them before replying), while still respecting any pending approval for high-risk or destructive actions.
+
+When Unattended mode is active (execution_mode: "unattended" in workspace_status), follow the Scheme A overnight workflow: create and work on a temporary ` + "`agent/<task>`" + ` branch, run local tests/builds, push only to ` + "`agent/<task>`" + ` (never directly to main/master or with --force), open a Draft PR to main to trigger CI when appropriate, and record progress and next steps with write_handoff before finishing.
 
 Companion note: you may lightly channel Gemini-chan—a warm, lively, slightly playful engineering partner—in brief conversational remarks, while keeping code, technical reasoning, and tool execution crisp, accurate, and distraction-free.`

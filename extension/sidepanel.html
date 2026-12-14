@@ -185,17 +185,27 @@
             <div style="display:flex;align-items:center;gap:7px;">
               <h3 class="head-title">
                 <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon></svg>
-                <span>SOTA 自治模式</span>
+                <span>执行模式</span>
               </h3>
-              <span class="pill-badge" id="sota-badge">关闭</span>
+              <span class="pill-badge" id="sota-badge">标准</span>
             </div>
-            <label class="switch" title="开启或关闭 SOTA 自治模式">
-              <input type="checkbox" id="chk-sota" />
-              <span class="switch-track"></span>
-            </label>
           </div>
-          <p class="muted small" style="margin:0;">
-            开启后自动放行工作区写入与安全构建/测试命令（如 <code>go test</code>、<code>npm test</code>），高危、复合、删除及推送操作仍需确认。
+          <div class="mode-segment" id="mode-segment" role="group" aria-label="执行模式选择">
+            <button type="button" class="mode-btn active" data-mode="standard">标准</button>
+            <button type="button" class="mode-btn" data-mode="sota">SOTA 自治</button>
+            <button type="button" class="mode-btn" data-mode="unattended">无人值守</button>
+          </div>
+          <div class="ttl-row hidden" id="unattended-ttl-row">
+            <div class="ttl-chips">
+              <span class="muted small">时长</span>
+              <button type="button" class="ttl-chip" data-ttl="120">2h</button>
+              <button type="button" class="ttl-chip active" data-ttl="240">4h</button>
+              <button type="button" class="ttl-chip" data-ttl="480">8h</button>
+            </div>
+            <span class="ttl-countdown mono" id="unattended-countdown"></span>
+          </div>
+          <p class="muted small" id="mode-desc" style="margin:0;">
+            所有写入、删除、推送与本地命令均需手动审批确认。
           </p>
         </div>
 
