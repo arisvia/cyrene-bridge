@@ -29,6 +29,8 @@ func startTree(t *Tree, cmd *exec.Cmd) error {
 		}
 		return nil
 	}
-	t.close = func() error { return nil }
+	// Match Windows job-object close semantics: releasing the handle
+	// guarantees no leftover process tree outlives the handle.
+	t.close = func() error { return t.Kill() }
 	return nil
 }

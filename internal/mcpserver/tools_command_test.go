@@ -1175,9 +1175,14 @@ func TestAPathWithASpace(t *testing.T) {
 		quoted = `'` + script + `'`
 	}
 
-	// The bare path as the whole command runs, which is what the tool's
-	// description tells the model to do.
-	res := call(t, h.client, "run_command", map[string]any{"project": "proj", "command": bare})
+	// On Windows, the bare path as the whole command runs because Go quotes
+	// it for cmd.exe. On POSIX shells (/bin/sh -c), paths with spaces must
+	// be quoted so the shell does not split on whitespace.
+	runCmd := bare
+	if os.PathSeparator != '\\' {
+		runCmd = quoted
+	}
+	res := call(t, h.client, "run_command", map[string]any{"project": "proj", "command": runCmd})
 	p := payload(t, res)
 	if p["status"] != "exited" || p["exit_code"] != float64(0) {
 		t.Fatalf("a bare path with a space failed: %s", payloadText(res))

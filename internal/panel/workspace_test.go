@@ -118,16 +118,17 @@ func TestNormalizeWorkspaceRejectsHomeRoot(t *testing.T) {
 }
 
 func TestIsWithin(t *testing.T) {
+	base := filepath.Join(t.TempDir(), "proj")
 	cases := []struct {
 		root, path string
 		want       bool
 	}{
-		{`c:\proj`, `c:\proj`, true},
-		{`c:\proj`, `c:\proj\sub`, true},
+		{base, base, true},
+		{base, filepath.Join(base, "sub"), true},
 		// The classic prefix mistake: C:\project must not count as inside C:\proj.
-		{`c:\proj`, `c:\project`, false},
-		{`c:\proj`, `c:\other`, false},
-		{`c:\proj`, `c:\proj\..\other`, false},
+		{base, base + "ect", false},
+		{base, filepath.Join(filepath.Dir(base), "other"), false},
+		{base, filepath.Join(base, "..", "other"), false},
 	}
 	for _, tc := range cases {
 		if got := isWithin(tc.root, tc.path); got != tc.want {

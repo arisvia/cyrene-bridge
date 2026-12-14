@@ -1322,6 +1322,11 @@ func TestGitExecRefusesPathsOutsideTheWorkspace(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	sysHosts := "/etc/hosts"
+	if os.PathSeparator == '\\' {
+		sysHosts = `C:\Windows\System32\drivers\etc\hosts`
+	}
+
 	cases := [][]string{
 		{"diff", "--no-index", "--", outside, "README.md"},
 		{"diff", "--no-index", outside, "README.md"},
@@ -1332,7 +1337,7 @@ func TestGitExecRefusesPathsOutsideTheWorkspace(t *testing.T) {
 		{"format-patch", "-1", "--output-directory=" + outside},
 		{"archive", "--output=" + outside, "HEAD"},
 		{"diff", "--", "../outside.txt"},
-		{"diff", "--", `C:\Windows\System32\drivers\etc\hosts`},
+		{"diff", "--", sysHosts},
 	}
 	for _, args := range cases {
 		res := call(t, h.client, "git_exec", map[string]any{"project": "proj", "args": args})

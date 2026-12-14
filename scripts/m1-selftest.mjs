@@ -647,7 +647,7 @@ async function main() {
     for (const [label, path] of [
       ['parent reference', '../outside.txt'],
       ['deep parent reference', 'src/../../outside.txt'],
-      ['absolute path elsewhere', 'C:/Windows/System32/drivers/etc/hosts'],
+      ['absolute path elsewhere', process.platform === 'win32' ? 'C:/Windows/System32/drivers/etc/hosts' : '/etc/hosts'],
     ]) {
       const esc = await callTool('read_file', { project: 'selftest', path });
       ok(`read_file refuses ${label}`, esc.r.json?.result?.isError === true, esc.text.slice(0, 120));
