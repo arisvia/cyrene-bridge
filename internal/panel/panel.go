@@ -71,6 +71,12 @@ type ModeControl interface {
 	SetExecutionMode(mode string, ttl time.Duration) (string, int64)
 }
 
+// UnattendedTelemetry is an optional interface implemented by the MCP layer to
+// expose live unattended circuit-breaker counters to the panel.
+type UnattendedTelemetry interface {
+	UnattendedStats() (cmds, maxCmds, failStreak, maxFailStreak int)
+}
+
 // New returns a panel Server. auth must be non-nil: every route but login
 // requires a session.
 func New(cfg *config.Config, s *store.Store, auth *Auth) *Server {
@@ -100,6 +106,7 @@ func (p *Server) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/policies/grant", p.requireSession(p.handleGrant))
 	mux.HandleFunc("POST /api/policies/revoke", p.requireSession(p.handleRevoke))
 	mux.HandleFunc("POST /api/workspaces", p.requireSession(p.handleAddWorkspace))
+	mux.HandleFunc("POST /api/workspaces/remove", p.requireSession(p.handleRemoveWorkspace))
 	mux.HandleFunc("POST /api/connections/revoke", p.requireSession(p.handleRevokeConnection))
 	mux.HandleFunc("GET /api/audit", p.requireSession(p.handleAudit))
 	// The same log as CSV, so the owner can keep a record outside the bridge.
@@ -115,6 +122,7 @@ func (p *Server) Register(mux *http.ServeMux) {
 	// carry the same session and CSRF requirements as a policy change.
 	mux.HandleFunc("GET /api/approvals", p.requireSession(p.handleApprovals))
 	mux.HandleFunc("POST /api/approvals/decide", p.requireSession(p.handleApprovalDecide))
+	mux.HandleFunc("POST /api/approvals/decide-batch", p.requireSession(p.handleApprovalDecideBatch))
 	// Running commands. Stopping one ends a process tree, so it carries the
 	// same session and CSRF requirements as a policy change.
 	mux.HandleFunc("GET /api/jobs", p.requireSession(p.handleJobs))
@@ -128,7 +136,11 @@ func (p *Server) Register(mux *http.ServeMux) {
 	// are a standing exemption from the approval card, so they must be
 	// visible and removable from the same place that granted them.
 	mux.HandleFunc("GET /api/prefixes", p.requireSession(p.handlePrefixes))
+	mux.HandleFunc("POST /api/prefixes/add", p.requireSession(p.handleAddPrefix))
 	mux.HandleFunc("POST /api/prefixes/remove", p.requireSession(p.handleRemovePrefix))
+	// Trash recovery so deleted files can be inspected and restored from the panel.
+	mux.HandleFunc("GET /api/trash", p.requireSession(p.handleTrashList))
+	mux.HandleFunc("POST /api/trash/restore", p.requireSession(p.handleTrashRestore))
 	// Execution mode toggles (legacy SOTA boolean + 3-tier standard/sota/unattended).
 	mux.HandleFunc("POST /api/sota", p.requireSession(p.handleSOTAMode))
 	mux.HandleFunc("POST /api/mode", p.requireSession(p.handleExecutionMode))
@@ -381,7 +393,7 @@ func (p *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	util.WriteJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"origin": p.cfg.Origin,
 		"pairing": map[string]any{
 			"open":       ps.PairingOpen(),
@@ -396,7 +408,17 @@ func (p *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"execution_mode":   execMode,
 		"unattended_until": unattendedUntil,
 		"now":              time.Now().Unix(),
-	})
+	}
+	if ut, ok := p.jobs.(UnattendedTelemetry); ok {
+		cmds, maxCmds, failStreak, maxFail := ut.UnattendedStats()
+		resp["unattended_stats"] = map[string]int{
+			"commands":     cmds,
+			"max_commands": maxCmds,
+			"fail_streak":  failStreak,
+			"max_failures": maxFail,
+		}
+	}
+	util.WriteJSON(w, http.StatusOK, resp)
 }
 
 // ------------------------------------------------------------------ events
@@ -652,6 +674,39 @@ func (p *Server) handleAddWorkspace(w http.ResponseWriter, r *http.Request) {
 	util.WriteJSON(w, http.StatusOK, map[string]any{"id": ws.ID, "path": ws.Path})
 }
 
+func (p *Server) handleRemoveWorkspace(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ID string `json:"id"`
+	}
+	if !decode(w, r, &body) {
+		return
+	}
+	id := strings.ToLower(strings.TrimSpace(body.ID))
+	if id == "" {
+		fail(w, http.StatusBadRequest, "bad_request", "id is required")
+		return
+	}
+	if _, err := p.store.GetWorkspace(r.Context(), id); err != nil {
+		fail(w, http.StatusNotFound, "unknown_workspace", "no such workspace is registered")
+		return
+	}
+	stopped := 0
+	if conns, err := p.store.ListConnections(r.Context()); err == nil {
+		for _, c := range conns {
+			_ = p.store.MarkStaleForWorkspace(r.Context(), c.ID, id)
+			if p.jobs != nil {
+				stopped += p.jobs.StopJobsForWorkspace(c.ID, id, "the workspace was removed")
+			}
+		}
+	}
+	if err := p.store.RemoveWorkspace(r.Context(), id); err != nil {
+		fail(w, http.StatusInternalServerError, "unavailable", "could not remove the workspace")
+		return
+	}
+	p.events.Publish("workspace_removed", map[string]string{"id": id})
+	util.WriteJSON(w, http.StatusOK, map[string]any{"removed": true, "id": id, "jobs_stopped": stopped})
+}
+
 // ------------------------------------------------------------ connections
 
 func (p *Server) handleRevokeConnection(w http.ResponseWriter, r *http.Request) {
@@ -814,6 +869,59 @@ func (p *Server) handleApprovalDecide(w http.ResponseWriter, r *http.Request) {
 		"id": body.ID, "decision": body.Decision, "connection_id": a.ConnectionID,
 	})
 	util.WriteJSON(w, http.StatusOK, map[string]any{"decided": true, "decision": body.Decision})
+}
+
+func (p *Server) handleApprovalDecideBatch(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		IDs      []string `json:"ids"`
+		Decision string   `json:"decision"`
+	}
+	if !decode(w, r, &body) {
+		return
+	}
+	if len(body.IDs) == 0 || body.Decision == "" {
+		fail(w, http.StatusBadRequest, "bad_request", "ids and decision are required")
+		return
+	}
+	if body.Decision != store.ApprovalAllowOnce && body.Decision != store.ApprovalDeny && body.Decision != store.ApprovalCancel {
+		fail(w, http.StatusBadRequest, "bad_request", "batch decision only supports allow_once, deny, or cancel")
+		return
+	}
+	okCount := 0
+	failCount := 0
+	for _, rawID := range body.IDs {
+		id := strings.TrimSpace(rawID)
+		if id == "" {
+			continue
+		}
+		a, err := p.store.GetApproval(r.Context(), id)
+		if err != nil || a.Status != store.ApprovalPending {
+			failCount++
+			continue
+		}
+		offered := false
+		for _, opt := range a.AllowOptions {
+			if opt == body.Decision {
+				offered = true
+				break
+			}
+		}
+		if !offered {
+			failCount++
+			continue
+		}
+		if err := p.store.DecideApproval(r.Context(), id, body.Decision, "", a.PolicyRevision); err != nil {
+			failCount++
+			continue
+		}
+		okCount++
+		p.events.Publish("approval_decided", map[string]string{
+			"id": id, "decision": body.Decision, "connection_id": a.ConnectionID,
+		})
+	}
+	util.WriteJSON(w, http.StatusOK, map[string]any{
+		"ok": okCount, "failed": failCount, "decision": body.Decision,
+	})
 }
 
 // ------------------------------------------------------------------ audit
@@ -1008,6 +1116,47 @@ func (p *Server) handlePrefixes(w http.ResponseWriter, r *http.Request) {
 		list = []string{}
 	}
 	util.WriteJSON(w, http.StatusOK, map[string]any{"prefixes": list})
+}
+
+func (p *Server) handleAddPrefix(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ConnectionID string `json:"connection_id"`
+		WorkspaceID  string `json:"workspace_id"`
+		Prefix       string `json:"prefix"`
+	}
+	if !decode(w, r, &body) {
+		return
+	}
+	conn := strings.TrimSpace(body.ConnectionID)
+	ws := strings.TrimSpace(body.WorkspaceID)
+	raw := strings.TrimSpace(body.Prefix)
+	if conn == "" || ws == "" || raw == "" {
+		fail(w, http.StatusBadRequest, "bad_request", "connection_id, workspace_id and prefix are required")
+		return
+	}
+	analysis := cmdrisk.Analyse(raw)
+	if !analysis.AllowsSimilar() {
+		fail(w, http.StatusBadRequest, "bad_prefix",
+			"prefix cannot be auto-allowed (avoid high-risk commands, shell operators, or empty prefixes)")
+		return
+	}
+	list, err := p.store.AddCommandPrefix(r.Context(), conn, ws, analysis.Prefix)
+	if errors.Is(err, store.ErrNotFound) {
+		fail(w, http.StatusNotFound, "no_policy",
+			"grant at least one permission for this connection and workspace before adding command prefixes")
+		return
+	}
+	if err != nil {
+		fail(w, http.StatusBadRequest, "bad_prefix", err.Error())
+		return
+	}
+	_ = p.store.MarkStale(r.Context(), conn, ws, store.PermCommand)
+	p.events.Publish("prefix_added", map[string]string{
+		"connection_id": conn, "workspace_id": ws, "prefix": analysis.Prefix,
+	})
+	util.WriteJSON(w, http.StatusOK, map[string]any{
+		"added": true, "prefix": analysis.Prefix, "prefixes": list,
+	})
 }
 
 func (p *Server) handleRemovePrefix(w http.ResponseWriter, r *http.Request) {

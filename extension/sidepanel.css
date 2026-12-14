@@ -1164,3 +1164,71 @@ html[data-theme="light"] .diff-add { color: #15803d; }
 html[data-theme="light"] .diff-del { color: #b91c1c; }
 html[data-theme="light"] .diff-hunk { color: #0369a1; }
 html[data-theme="light"] .toast { background: rgba(255, 255, 255, 0.88); color: #0f172a; border-color: rgba(99, 102, 241, 0.32); box-shadow: 0 12px 32px rgba(15, 23, 42, 0.14), inset 0 1px 0 #fff; }
+
+/* ================= Phase 2 Console Enhancements ================= */
+.telemetry-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 9px;
+  border-radius: 9px;
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(251, 191, 36, 0.28);
+  font-size: 11.5px;
+  color: #fde68a;
+}
+.telemetry-row.warn {
+  background: rgba(239, 68, 68, 0.16);
+  border-color: rgba(248, 113, 113, 0.42);
+  color: #fecaca;
+}
+html[data-theme="light"] .telemetry-row {
+  background: rgba(245, 158, 11, 0.14);
+  border-color: rgba(217, 119, 6, 0.34);
+  color: #92400e;
+}
+html[data-theme="light"] .telemetry-row.warn {
+  background: rgba(239, 68, 68, 0.12);
+  border-color: rgba(220, 38, 38, 0.34);
+  color: #b91c1c;
+}
+.policy-details > summary {
+  list-style: none;
+  cursor: pointer;
+}
+.policy-details > summary::-webkit-details-marker {
+  display: none;
+}
+.policy-presets {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin: 6px 0 4px;
+  flex-wrap: wrap;
+}
+.trash-row, .task-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--border);
+}
+.trash-row:last-child, .task-row:last-child {
+  border-bottom: none;
+}
+.trash-meta, .task-meta {
+  min-width: 0;
+  flex: 1;
+}
+.trash-path {
+  font-size: 12px;
+  word-break: break-all;
+}
+.ws-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}

@@ -466,6 +466,29 @@ func (s *Store) ListTrash(ctx context.Context, workspaceID string) ([]TrashEntry
 	return out, rows.Err()
 }
 
+// ListAllTrash returns recent trash entries across every workspace, newest first.
+func (s *Store) ListAllTrash(ctx context.Context, limit int) ([]TrashEntry, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, workspace_id, orig_path, trash_path, deleted_at FROM trash
+		 ORDER BY deleted_at DESC, id DESC LIMIT ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []TrashEntry
+	for rows.Next() {
+		var t TrashEntry
+		if err := rows.Scan(&t.ID, &t.WorkspaceID, &t.OrigPath, &t.TrashPath, &t.DeletedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
 // GetTrash returns one trash entry by id.
 func (s *Store) GetTrash(ctx context.Context, id string) (*TrashEntry, error) {
 	var t TrashEntry

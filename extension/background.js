@@ -896,16 +896,29 @@ async function handleMessage(msg, sender) {
       const ids = Array.isArray(msg.ids) ? msg.ids.filter(Boolean) : [];
       const decision = msg.decision || "deny";
       if (!ids.length) return { ok: 0, failed: 0 };
-      const results = await Promise.allSettled(
-        ids.map((id) =>
-          apiFetch("/api/approvals/decide", {
-            method: "POST",
-            body: { id, decision },
-          })
-        )
-      );
-      const ok = results.filter((r) => r.status === "fulfilled").length;
-      const failed = results.length - ok;
+      let ok = 0;
+      let failed = 0;
+      try {
+        const res = await apiFetch("/api/approvals/decide-batch", {
+          method: "POST",
+          body: { ids, decision },
+        });
+        ok = Number(res?.ok ?? ids.length);
+        failed = Number(res?.failed ?? 0);
+      } catch (err) {
+        if (!String(err?.message || "").includes("404")) throw err;
+        for (const id of ids) {
+          try {
+            await apiFetch("/api/approvals/decide", {
+              method: "POST",
+              body: { id, decision },
+            });
+            ok++;
+          } catch {
+            failed++;
+          }
+        }
+      }
       if (decision === "deny" || decision === "cancel") {
         setTemporaryMood("thinking", `已批量拒绝 ${ok} 项操作`, 2400);
       } else {
@@ -993,7 +1006,15 @@ async function handleMessage(msg, sender) {
       await refreshAll();
       return res;
     }
-
+    case "REMOVE_WORKSPACE": {
+      const res = await apiFetch("/api/workspaces/remove", {
+        method: "POST",
+        body: { id: msg.id },
+      });
+      setTemporaryMood("thinking", `已移除工作区 ${msg.id}`, 2400);
+      await refreshAll();
+      return res;
+    }
 
     case "REVOKE_CONNECTION": {
       const res = await apiFetch("/api/connections/revoke", {
@@ -1050,6 +1071,15 @@ async function handleMessage(msg, sender) {
           msg.connection_id
         )}&workspace_id=${encodeURIComponent(msg.workspace_id)}`
       );
+    case "PREFIX_ADD":
+      return await apiFetch("/api/prefixes/add", {
+        method: "POST",
+        body: {
+          connection_id: msg.connection_id,
+          workspace_id: msg.workspace_id,
+          prefix: msg.prefix,
+        },
+      });
     case "PREFIX_REMOVE":
       return await apiFetch("/api/prefixes/remove", {
         method: "POST",
@@ -1059,6 +1089,22 @@ async function handleMessage(msg, sender) {
           prefix: msg.prefix,
         },
       });
+
+    case "TRASH_LIST": {
+      const qs = msg.workspace_id
+        ? `?workspace_id=${encodeURIComponent(msg.workspace_id)}`
+        : "";
+      return await apiFetch(`/api/trash${qs}`);
+    }
+    case "TRASH_RESTORE": {
+      const res = await apiFetch("/api/trash/restore", {
+        method: "POST",
+        body: { id: msg.id },
+      });
+      setTemporaryMood("cache_happy", `已恢复文件：${res?.restored || ""}`, 2800);
+      await refreshAll();
+      return res;
+    }
 
     case "GIT_SUMMARY": {
       const qs = msg.workspace_id

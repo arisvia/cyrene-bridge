@@ -389,6 +389,32 @@ func (s *Store) AddWorkspace(ctx context.Context, id, path string, isDefault boo
 	return tx.Commit()
 }
 
+// RemoveWorkspace unregisters a workspace by id. Foreign-key cascades remove
+// its per-connection policy rows. If the removed workspace was the default, the
+// first remaining workspace (alphabetically) becomes default.
+func (s *Store) RemoveWorkspace(ctx context.Context, id string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var wasDefault bool
+	err = tx.QueryRowContext(ctx, `SELECT is_default FROM workspaces WHERE id = ?`, id).Scan(&wasDefault)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM workspaces WHERE id = ?`, id); err != nil {
+		return err
+	}
+	if wasDefault {
+		_, _ = tx.ExecContext(ctx, `UPDATE workspaces SET is_default = 1 WHERE id = (SELECT id FROM workspaces ORDER BY id LIMIT 1)`)
+	}
+	return tx.Commit()
+}
+
 // ------------------------------------------------------------------ policies
 
 // Permission keys.

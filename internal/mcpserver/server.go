@@ -184,6 +184,14 @@ func (s *Server) UnattendedMode() bool {
 	return mode == ModeUnattended
 }
 
+// UnattendedStats returns current command and failure-streak counters alongside
+// their circuit-breaker ceilings for panel telemetry.
+func (s *Server) UnattendedStats() (cmds, maxCmds, failStreak, maxFailStreak int) {
+	s.modeMu.Lock()
+	defer s.modeMu.Unlock()
+	return s.unattendedCmds, MaxUnattendedCommands, s.unattendedFailStreak, MaxUnattendedFailures
+}
+
 // SetSOTAMode toggles SOTA autonomous mode at runtime (backward-compatible).
 func (s *Server) SetSOTAMode(enabled bool) {
 	if enabled {

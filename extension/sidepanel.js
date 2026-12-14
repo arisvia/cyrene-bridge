@@ -11,6 +11,9 @@ const PERMS = [
 let appState = null;
 let auditEntries = [];
 let openLogJobId = "";
+let openLogJobText = "";
+const expandedPolicyKeys = new Set();
+let currentTasksList = [];
 let toastTimer = null;
 
 function rpc(msg) {
@@ -251,10 +254,15 @@ function renderApprovals(list) {
         .join("");
 
       const detail = a.command
-        ? `<div class="code-box">$ ${esc(a.command)}</div>`
+        ? `<div class="code-box" style="display:flex;align-items:flex-start;justify-content:space-between;gap:8px;"><span style="word-break:break-all;">$ ${esc(a.command)}</span><button class="ghost-btn" type="button" style="flex-shrink:0;padding:2px 6px;font-size:10.5px;" data-copy-cmd="${esc(a.command)}">复制</button></div>`
         : a.diff
         ? `<div class="code-box">${fmtDiff(a.diff)}</div>`
         : "";
+
+      const expSec = a.expires_at ? Math.max(0, Math.floor(Number(a.expires_at) - Date.now() / 1000)) : 0;
+      const expText = expSec > 0
+        ? `剩 ${Math.floor(expSec / 60)}m${String(expSec % 60).padStart(2, "0")}s`
+        : `截止 ${fmtTime(a.expires_at)}`;
 
       return `
         <div class="card approval-card">
@@ -264,7 +272,7 @@ function renderApprovals(list) {
               <span class="pill-badge">${esc(a.workspace_id || "-")}</span>
               <span class="pill-badge ${esc(a.risk || "unknown")}">${esc(a.risk || "ask")}</span>
             </div>
-            <span class="muted small">截止 ${fmtTime(a.expires_at)}</span>
+            <span class="muted small mono">${esc(expText)}</span>
           </div>
           ${a.impact ? `<div class="small">${esc(a.impact)}</div>` : ""}
           ${detail}
@@ -273,6 +281,14 @@ function renderApprovals(list) {
       `;
     })
     .join("");
+
+  el.querySelectorAll("[data-copy-cmd]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      navigator.clipboard.writeText(btn.getAttribute("data-copy-cmd") || "").then(() => {
+        showToast("已复制命令");
+      });
+    });
+  });
 
   el.querySelectorAll("[data-batch-decide]").forEach((btn) => {
     btn.addEventListener("click", async () => {
@@ -402,9 +418,12 @@ function renderWorkspaces(list) {
             ${w.is_default ? `<span class="pill-badge ok">默认</span>` : ""}
             ${gitBadge}
           </div>
-          ${!w.is_default ? `<button class="ghost-btn" data-set-default-ws="${esc(w.id)}" data-ws-path="${esc(w.path)}">设为默认</button>` : ""}
+          <div class="ws-actions">
+            ${!w.is_default ? `<button class="ghost-btn" data-set-default-ws="${esc(w.id)}" data-ws-path="${esc(w.path)}">设为默认</button>` : ""}
+            <button class="ghost-btn" style="color:#f87171;" data-remove-ws="${esc(w.id)}" title="移除此工作区注册（不删除磁盘文件）">移除</button>
+          </div>
         </div>
-        <div class="mono small muted" style="word-break:break-all;">${esc(w.path)}</div>
+        <div class="mono small muted" style="word-break:break-all;cursor:pointer;" data-copy-path="${esc(w.path)}" title="点击复制路径">${esc(w.path)}</div>
       </div>
     `;
       }
@@ -418,6 +437,24 @@ function renderWorkspaces(list) {
       rpc({ type: "SET_DEFAULT_WORKSPACE", id, path })
         .then(() => showToast(`已设 ${id} 为默认工作区`))
         .catch((e) => showToast(`切换失败：${e.message}`));
+    });
+  });
+
+  el.querySelectorAll("[data-remove-ws]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = btn.getAttribute("data-remove-ws");
+      if (!confirm(`确定移除工作区「${id}」？\n（仅取消注册并停止其后台命令，不会删除本地目录文件）`)) return;
+      rpc({ type: "REMOVE_WORKSPACE", id })
+        .then(() => showToast(`已移除工作区 ${id}`))
+        .catch((e) => showToast(`移除失败：${e.message}`));
+    });
+  });
+
+  el.querySelectorAll("[data-copy-path]").forEach((node) => {
+    node.addEventListener("click", () => {
+      navigator.clipboard.writeText(node.getAttribute("data-copy-path") || "").then(() => {
+        showToast("已复制工作区路径");
+      });
     });
   });
 
@@ -455,6 +492,57 @@ function syncGitAndEnvWorkspaceSelectors(workspaces) {
       envSel.value = prev;
     }
   }
+  const trashSel = document.getElementById("trash-ws-select");
+  if (trashSel) {
+    const prev = trashSel.value;
+    trashSel.innerHTML =
+      `<option value="">全部工作区</option>` +
+      workspaces.map((w) => `<option value="${esc(w.id)}">${esc(w.id)}</option>`).join("");
+    if (prev && workspaces.some((w) => w.id === prev)) {
+      trashSel.value = prev;
+    }
+  }
+  const prefixWsSel = document.getElementById("prefix-ws-select");
+  if (prefixWsSel) {
+    const prev = prefixWsSel.value;
+    const def = workspaces.find((w) => w.is_default)?.id || workspaces[0]?.id || "";
+    prefixWsSel.innerHTML = workspaces.length
+      ? workspaces.map((w) => `<option value="${esc(w.id)}">${esc(w.id)}</option>`).join("")
+      : `<option value="">无工作区</option>`;
+    if (prev && workspaces.some((w) => w.id === prev)) {
+      prefixWsSel.value = prev;
+    } else if (def) {
+      prefixWsSel.value = def;
+    }
+  }
+  const tasksWsSel = document.getElementById("tasks-ws-select");
+  if (tasksWsSel) {
+    const prev = tasksWsSel.value;
+    const def = workspaces.find((w) => w.is_default)?.id || workspaces[0]?.id || "";
+    tasksWsSel.innerHTML = workspaces.length
+      ? workspaces.map((w) => `<option value="${esc(w.id)}">${esc(w.id)}</option>`).join("")
+      : `<option value="">无工作区</option>`;
+    if (prev && workspaces.some((w) => w.id === prev)) {
+      tasksWsSel.value = prev;
+    } else if (def) {
+      tasksWsSel.value = def;
+    }
+  }
+  const prefixConnSel = document.getElementById("prefix-conn-select");
+  if (prefixConnSel) {
+    const conns = appState?.status?.connections || [];
+    const prev = prefixConnSel.value;
+    prefixConnSel.innerHTML = conns.length
+      ? conns
+          .map((c) => `<option value="${esc(c.id)}">${esc(c.client_name || "MCP")} (${esc(shortId(c.id))})</option>`)
+          .join("")
+      : `<option value="">无连接</option>`;
+    if (prev && conns.some((c) => c.id === prev)) {
+      prefixConnSel.value = prev;
+    } else if (conns[0]?.id) {
+      prefixConnSel.value = conns[0].id;
+    }
+  }
 }
 
 function switchPermSubTab(name, focusWsId) {
@@ -471,6 +559,52 @@ function switchPermSubTab(name, focusWsId) {
     loadGitSummary(focusWsId || sel?.value || "");
   } else if (name === "env") {
     loadEnvVars();
+  } else if (name === "trash") {
+    loadTrash();
+  }
+}
+
+async function loadTrash() {
+  const el = document.getElementById("trash-list");
+  if (!el) return;
+  const wsId = document.getElementById("trash-ws-select")?.value || "";
+  el.innerHTML = `<div class="muted small">加载中…</div>`;
+  try {
+    const data = await rpc({ type: "TRASH_LIST", workspace_id: wsId });
+    const entries = data?.entries || [];
+    if (!entries.length) {
+      el.innerHTML = `<div class="muted small">回收站为空。</div>`;
+      return;
+    }
+    el.innerHTML = entries
+      .map(
+        (t) => `
+      <div class="trash-row">
+        <div class="trash-meta">
+          <div class="mono trash-path">${esc(t.orig_path)}</div>
+          <div class="muted small">${esc(t.workspace_id)} · ${fmtTime(t.deleted_at)}</div>
+        </div>
+        <button class="btn btn-secondary btn-sm" type="button" data-restore-trash="${esc(t.id)}">还原</button>
+      </div>
+    `
+      )
+      .join("");
+
+    el.querySelectorAll("[data-restore-trash]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        btn.disabled = true;
+        try {
+          const res = await rpc({ type: "TRASH_RESTORE", id: btn.getAttribute("data-restore-trash") });
+          showToast(`已还原：${res?.restored || ""}`);
+          loadTrash();
+        } catch (err) {
+          showToast(`还原失败：${err.message}`);
+          btn.disabled = false;
+        }
+      });
+    });
+  } catch (err) {
+    el.innerHTML = `<div class="err-banner">加载失败：${esc(err.message)}</div>`;
   }
 }
 
@@ -613,10 +747,13 @@ function renderPolicies(status) {
   }
 
   const cards = [];
+  const totalPairs = conns.length * workspaces.length;
   for (const c of conns) {
     for (const w of workspaces) {
-      const p = policyMap.get(`${c.id}::${w.id}`);
+      const key = `${c.id}::${w.id}`;
+      const p = policyMap.get(key);
       const rev = p?.revision || 0;
+      const isOpen = totalPairs <= 2 || expandedPolicyKeys.has(key);
 
       const rows = PERMS.map((pm) => {
         const cur = p?.[pm.key] || p?.permissions?.[pm.key] || "deny";
@@ -645,15 +782,22 @@ function renderPolicies(status) {
 
       cards.push(`
         <div class="card">
-          <div class="card-head">
-            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-              <strong>${esc(w.id)}</strong>
-              <span class="id-chip mono" data-copy="${esc(c.id)}" title="复制连接 ID"><span>${esc(shortId(c.id))}</span>${ICO.copy}</span>
-              <span class="pill-badge">${rev > 0 ? `策略 v${rev}` : "未授权"}</span>
+          <details class="policy-details" data-pol-key="${esc(key)}" ${isOpen ? "open" : ""}>
+            <summary class="card-head">
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                <strong>${esc(w.id)}</strong>
+                <span class="id-chip mono" data-copy="${esc(c.id)}" title="复制连接 ID"><span>${esc(shortId(c.id))}</span>${ICO.copy}</span>
+                <span class="pill-badge">${rev > 0 ? `策略 v${rev}` : "未授权"}</span>
+              </div>
+              ${rev > 0 ? `<button class="btn btn-danger btn-sm" data-revoke-pol-conn="${esc(c.id)}" data-revoke-pol-ws="${esc(w.id)}">清空</button>` : ""}
+            </summary>
+            <div class="policy-presets">
+              <span class="muted small">快捷预设：</span>
+              <button class="ghost-btn" type="button" data-pol-preset="readonly" data-grant-conn="${esc(c.id)}" data-grant-ws="${esc(w.id)}">只读</button>
+              <button class="ghost-btn" type="button" data-pol-preset="dev" data-grant-conn="${esc(c.id)}" data-grant-ws="${esc(w.id)}">标准开发</button>
             </div>
-            ${rev > 0 ? `<button class="btn btn-danger btn-sm" data-revoke-pol-conn="${esc(c.id)}" data-revoke-pol-ws="${esc(w.id)}">清空</button>` : ""}
-          </div>
-          <div>${rows}</div>
+            <div>${rows}</div>
+          </details>
         </div>
       `);
     }
@@ -661,6 +805,38 @@ function renderPolicies(status) {
 
   el.innerHTML = cards.join("");
   bindCopyChips(el);
+
+  el.querySelectorAll(".policy-details").forEach((det) => {
+    det.addEventListener("toggle", () => {
+      const k = det.getAttribute("data-pol-key");
+      if (!k) return;
+      if (det.open) expandedPolicyKeys.add(k);
+      else expandedPolicyKeys.delete(k);
+    });
+  });
+
+  el.querySelectorAll("[data-pol-preset]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const preset = btn.getAttribute("data-pol-preset");
+      const connection_id = btn.getAttribute("data-grant-conn");
+      const workspace_id = btn.getAttribute("data-grant-ws");
+      const plan =
+        preset === "readonly"
+          ? { read: "allow", write: "deny", delete: "deny", push: "deny", command: "deny" }
+          : { read: "allow", write: "allow", delete: "ask", push: "ask", command: "ask" };
+      btn.disabled = true;
+      try {
+        for (const [permission, decision] of Object.entries(plan)) {
+          await rpc({ type: "POLICY_GRANT", connection_id, workspace_id, permission, decision });
+        }
+        showToast(preset === "readonly" ? "已应用「只读」预设" : "已应用「标准开发」预设");
+      } catch (e) {
+        showToast(`应用失败：${e.message}`);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  });
 
   el.querySelectorAll("[data-grant-perm]").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -700,6 +876,7 @@ function renderJobs(jobs) {
     .slice(0, 30)
     .map((j) => {
       const isRun = j.status === "running";
+      const isOpen = openLogJobId === j.id;
       return `
         <div class="card">
           <div class="card-head">
@@ -712,10 +889,10 @@ function renderJobs(jobs) {
           </div>
           <div class="code-box">$ ${esc(j.command)}</div>
           <div style="display:flex;gap:6px;justify-content:flex-end;">
-            <button class="btn btn-secondary btn-sm" data-job-log="${esc(j.id)}">查看输出</button>
+            <button class="btn btn-secondary btn-sm" data-job-log="${esc(j.id)}">${isOpen ? "收起输出" : "查看输出"}</button>
             ${isRun ? `<button class="btn btn-danger btn-sm" data-job-stop="${esc(j.id)}">停止</button>` : ""}
           </div>
-          <div class="code-box hidden" id="job-log-${esc(j.id)}"></div>
+          <div class="code-box ${isOpen ? "" : "hidden"}" id="job-log-${esc(j.id)}">${isOpen ? esc(openLogJobText || "加载输出中…") : ""}</div>
         </div>
       `;
     })
@@ -734,19 +911,27 @@ function renderJobs(jobs) {
       const id = b.getAttribute("data-job-log");
       const box = document.getElementById(`job-log-${id}`);
       if (!box.classList.contains("hidden")) {
+        openLogJobId = "";
+        openLogJobText = "";
         box.classList.add("hidden");
+        b.textContent = "查看输出";
         return;
       }
+      openLogJobId = id;
+      openLogJobText = "加载输出中…";
+      b.textContent = "收起输出";
       box.classList.remove("hidden");
-      box.textContent = "加载输出中…";
+      box.textContent = openLogJobText;
       try {
         const log = await rpc({ type: "JOB_LOG", id });
         const out = [log.stdout, log.stderr ? `[stderr]\n${log.stderr}` : ""]
           .filter(Boolean)
           .join("\n\n");
-        box.textContent = out || "(无输出)";
+        openLogJobText = out || "(无输出)";
+        if (openLogJobId === id) box.textContent = openLogJobText;
       } catch (e) {
-        box.textContent = `加载失败：${e.message}`;
+        openLogJobText = `加载失败：${e.message}`;
+        if (openLogJobId === id) box.textContent = openLogJobText;
       }
     });
   });
@@ -857,6 +1042,55 @@ async function loadPrefixes() {
   });
 }
 
+async function loadTasks() {
+  const box = document.getElementById("tasks-list");
+  const wsId = document.getElementById("tasks-ws-select")?.value || "";
+  if (!box) return;
+  if (!wsId) {
+    currentTasksList = [];
+    box.innerHTML = `<div class="muted small">请先注册工作区。</div>`;
+    return;
+  }
+  box.innerHTML = `<div class="muted small">加载中…</div>`;
+  try {
+    const data = await rpc({ type: "TASKS_GET", workspace_id: wsId });
+    currentTasksList = Array.isArray(data?.tasks) ? data.tasks : [];
+    if (!currentTasksList.length) {
+      box.innerHTML = `<div class="muted small">该工作区尚未注册预定义任务。</div>`;
+      return;
+    }
+    box.innerHTML = currentTasksList
+      .map(
+        (t, idx) => `
+      <div class="task-row">
+        <div class="task-meta">
+          <div><strong class="mono">${esc(t.name)}</strong> ${t.description ? `<span class="muted small">· ${esc(t.description)}</span>` : ""}</div>
+          <div class="mono small muted" style="word-break:break-all;">$ ${esc((t.argv || []).join(" "))}</div>
+        </div>
+        <button class="btn btn-danger btn-sm" type="button" data-del-task="${idx}">删除</button>
+      </div>
+    `
+      )
+      .join("");
+
+    box.querySelectorAll("[data-del-task]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const idx = Number(btn.getAttribute("data-del-task"));
+        const next = currentTasksList.filter((_, i) => i !== idx);
+        try {
+          await rpc({ type: "TASKS_SET", workspace_id: wsId, tasks: next });
+          showToast("已删除任务");
+          loadTasks();
+        } catch (err) {
+          showToast(`删除失败：${err.message}`);
+        }
+      });
+    });
+  } catch (err) {
+    box.innerHTML = `<div class="err-banner">加载失败：${esc(err.message)}</div>`;
+  }
+}
+
 function bindCopyChips(container) {
   container.querySelectorAll("[data-copy]").forEach((chip) => {
     chip.addEventListener("click", () => {
@@ -886,6 +1120,10 @@ function selectTab(idx, snapLens = true) {
     tabLens.style.transform = `translate3d(${clamped * 100}%, 0, 0)`;
   }
   if (changed && target === "audit") loadAudit();
+  if (changed && target === "jobs") {
+    loadPrefixes();
+    loadTasks();
+  }
 }
 
 (() => {
@@ -1090,6 +1328,7 @@ function renderExecutionMode(status) {
   const card = document.getElementById("sota-card");
   const badge = document.getElementById("sota-badge");
   const ttlRow = document.getElementById("unattended-ttl-row");
+  const telRow = document.getElementById("unattended-telemetry");
   const desc = document.getElementById("mode-desc");
 
   card.classList.toggle("active", mode === "sota");
@@ -1106,6 +1345,14 @@ function renderExecutionMode(status) {
     badge.innerHTML = `${ICO.zap}<span>无人值守</span>`;
     badge.className = "pill-badge warn";
     ttlRow.classList.remove("hidden");
+    const stats = status?.unattended_stats;
+    if (telRow && stats) {
+      telRow.classList.remove("hidden");
+      telRow.classList.toggle("warn", stats.fail_streak >= 3 || stats.commands >= stats.max_commands - 10);
+      telRow.innerHTML = `<span>熔断预算 · 命令 <strong class="mono">${stats.commands}/${stats.max_commands}</strong></span><span>连续失败 <strong class="mono">${stats.fail_streak}/${stats.max_failures}</strong></span>`;
+    } else if (telRow) {
+      telRow.classList.add("hidden");
+    }
     desc.innerHTML =
       "自动放行写入、可恢复删除、常规开发命令及 <code>agent/*</code> 分支推送（方案 A）；高危命令、复合管道、强推及主分支推送仍拦截，到期或连续失败自动熔断。";
     updateUnattendedCountdown();
@@ -1116,6 +1363,7 @@ function renderExecutionMode(status) {
     badge.innerHTML = `${ICO.zap}<span>自治中</span>`;
     badge.className = "pill-badge ok";
     ttlRow.classList.add("hidden");
+    if (telRow) telRow.classList.add("hidden");
     desc.innerHTML =
       "自动放行工作区写入与安全构建/测试命令（如 <code>go test</code>、<code>npm test</code>），高危、复合、删除及推送操作仍需确认。";
     updateUnattendedCountdown();
@@ -1123,6 +1371,7 @@ function renderExecutionMode(status) {
     badge.textContent = "标准";
     badge.className = "pill-badge hidden";
     ttlRow.classList.add("hidden");
+    if (telRow) telRow.classList.add("hidden");
     desc.textContent = "所有写入、删除、推送与本地命令均需手动审批确认。";
     updateUnattendedCountdown();
   }
@@ -1283,6 +1532,60 @@ document.getElementById("env-form")?.addEventListener("submit", async (e) => {
   }
 });
 document.getElementById("btn-env-refresh")?.addEventListener("click", loadEnvVars);
+document.getElementById("trash-ws-select")?.addEventListener("change", loadTrash);
+document.getElementById("btn-trash-refresh")?.addEventListener("click", loadTrash);
+
+document.querySelectorAll("[data-prefix-preset]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    const input = document.getElementById("prefix-input");
+    if (input) {
+      input.value = btn.getAttribute("data-prefix-preset") || "";
+      input.focus();
+    }
+  });
+});
+document.getElementById("prefix-add-form")?.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const connection_id = document.getElementById("prefix-conn-select")?.value || "";
+  const workspace_id = document.getElementById("prefix-ws-select")?.value || "";
+  const prefixInput = document.getElementById("prefix-input");
+  const prefix = prefixInput?.value.trim() || "";
+  if (!connection_id || !workspace_id || !prefix) {
+    showToast("请先选择连接、工作区并填写命令前缀");
+    return;
+  }
+  try {
+    await rpc({ type: "PREFIX_ADD", connection_id, workspace_id, prefix });
+    prefixInput.value = "";
+    showToast(`已添加允许前缀：${prefix}`);
+    loadPrefixes();
+  } catch (err) {
+    showToast(`添加失败：${err.message}`);
+  }
+});
+
+document.getElementById("tasks-ws-select")?.addEventListener("change", loadTasks);
+document.getElementById("btn-tasks-refresh")?.addEventListener("click", loadTasks);
+document.getElementById("task-add-form")?.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const wsId = document.getElementById("tasks-ws-select")?.value || "";
+  const name = document.getElementById("task-name")?.value.trim() || "";
+  const cmdLine = document.getElementById("task-cmd")?.value.trim() || "";
+  const description = document.getElementById("task-desc")?.value.trim() || "";
+  if (!wsId || !name || !cmdLine) return;
+  const argv = cmdLine.split(/\s+/).filter(Boolean);
+  const next = currentTasksList.filter((t) => t.name !== name).concat([{ name, argv, description }]);
+  try {
+    await rpc({ type: "TASKS_SET", workspace_id: wsId, tasks: next });
+    document.getElementById("task-name").value = "";
+    document.getElementById("task-cmd").value = "";
+    document.getElementById("task-desc").value = "";
+    showToast(`已保存任务：${name}`);
+    loadTasks();
+  } catch (err) {
+    showToast(`保存失败：${err.message}`);
+  }
+});
 
 document.getElementById("btn-load-prefixes").addEventListener("click", loadPrefixes);
 document.getElementById("btn-audit-filter").addEventListener("click", loadAudit);

@@ -962,9 +962,90 @@
     .island-layer.light-theme .pill-title { color: #0f172a; }
     .island-layer.light-theme .pill-sub { color: #475569; }
     .island-layer.light-theme .sota-pill {
+      background: rgba(99, 102, 241, 0.16);
+      border-color: rgba(79, 70, 229, 0.36);
+      color: #3730a3;
+    }
+    .island-layer.light-theme .sota-pill.unattended {
       background: rgba(245, 158, 11, 0.16);
       border-color: rgba(217, 119, 6, 0.38);
       color: #b45309;
+    }
+    .mode-bar {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      padding: 4px;
+      border-radius: 12px;
+      background: rgba(255, 255, 255, 0.05);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+    }
+    .mode-chip {
+      flex: 1;
+      border: 1px solid transparent;
+      background: transparent;
+      color: rgba(226, 232, 240, 0.72);
+      font-size: 11px;
+      font-weight: 600;
+      padding: 5px 6px;
+      border-radius: 9px;
+      cursor: pointer;
+      transition: background 0.18s ease, color 0.18s ease, border-color 0.18s ease;
+    }
+    .mode-chip:hover { color: #fff; background: rgba(255, 255, 255, 0.08); }
+    .mode-chip.active {
+      background: rgba(99, 102, 241, 0.28);
+      border-color: rgba(129, 140, 248, 0.45);
+      color: #fff;
+    }
+    .mode-chip.active.unattended {
+      background: rgba(245, 158, 11, 0.26);
+      border-color: rgba(251, 191, 36, 0.48);
+      color: #fef3c7;
+    }
+    .island-layer.light-theme .mode-bar {
+      background: rgba(15, 23, 42, 0.04);
+      border-color: rgba(15, 23, 42, 0.09);
+    }
+    .island-layer.light-theme .mode-chip { color: #475569; }
+    .island-layer.light-theme .mode-chip:hover { color: #0f172a; background: rgba(15, 23, 42, 0.06); }
+    .island-layer.light-theme .mode-chip.active {
+      background: rgba(79, 70, 229, 0.14);
+      border-color: rgba(79, 70, 229, 0.36);
+      color: #3730a3;
+    }
+    .island-layer.light-theme .mode-chip.active.unattended {
+      background: rgba(245, 158, 11, 0.18);
+      border-color: rgba(217, 119, 6, 0.4);
+      color: #b45309;
+    }
+    .apr-stack-actions {
+      display: inline-flex;
+      gap: 4px;
+      margin-left: auto;
+      flex-shrink: 0;
+    }
+    .stack-mini-btn {
+      width: 22px;
+      height: 22px;
+      border-radius: 6px;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      background: rgba(255, 255, 255, 0.08);
+      color: #e2e8f0;
+      font-size: 12px;
+      font-weight: 700;
+      line-height: 1;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .stack-mini-btn.ok:hover { background: rgba(16, 185, 129, 0.28); border-color: rgba(16, 185, 129, 0.5); color: #a7f3d0; }
+    .stack-mini-btn.no:hover { background: rgba(239, 68, 68, 0.28); border-color: rgba(239, 68, 68, 0.5); color: #fecaca; }
+    .island-layer.light-theme .stack-mini-btn {
+      border-color: rgba(15, 23, 42, 0.12);
+      background: rgba(255, 255, 255, 0.85);
+      color: #334155;
     }
     .island-layer.light-theme .icon-btn {
       background: rgba(15, 23, 42, 0.05);
@@ -1291,6 +1372,7 @@
   }
 
   let idleMetricTick = 0;
+  let lastUnattendedMin = -1;
   setInterval(() => {
     if (!currentState || document.hidden) return;
     applyIslandTheme(currentState);
@@ -1309,7 +1391,19 @@
         metricsChanged = updateGeminiMetrics(geminiThinking);
       }
     }
-    if (thinkingChanged || (metricsOn && metricsChanged && (geminiThinking || expanded))) {
+    let unattendedTickChanged = false;
+    const execMode = currentState.status?.execution_mode || "";
+    const uUntil = Number(currentState.status?.unattended_until || 0);
+    if (execMode === "unattended" && uUntil > 0) {
+      const curMin = Math.floor(Math.max(0, uUntil - Date.now() / 1000) / 60);
+      if (curMin !== lastUnattendedMin) {
+        lastUnattendedMin = curMin;
+        unattendedTickChanged = true;
+      }
+    } else if (lastUnattendedMin !== -1) {
+      lastUnattendedMin = -1;
+    }
+    if (thinkingChanged || unattendedTickChanged || (metricsOn && metricsChanged && (geminiThinking || expanded))) {
       render();
     }
   }, 500);
@@ -1719,6 +1813,19 @@
       rpc({ type: "SET_DEFAULT_WORKSPACE", id: wsId }).catch(() => {
         btn.disabled = false;
       });
+      return;
+    }
+
+    const nextMode = btn.getAttribute("data-set-mode");
+    if (nextMode && !btn.classList.contains("active")) {
+      btn.disabled = true;
+      rpc({
+        type: "SET_EXECUTION_MODE",
+        mode: nextMode,
+        ttl_minutes: nextMode === "unattended" ? 240 : 0,
+      }).catch(() => {
+        btn.disabled = false;
+      });
     }
   });
 
@@ -1768,6 +1875,8 @@
       sota: Boolean(st.status?.sota_mode),
       mode: st.status?.execution_mode || "",
       until: Number(st.status?.unattended_until || 0),
+      uMin: st.status?.execution_mode === "unattended" && st.status?.unattended_until ? Math.floor(Math.max(0, Number(st.status.unattended_until) - Date.now() / 1000) / 60) : 0,
+      uStats: st.status?.unattended_stats ? [st.status.unattended_stats.commands, st.status.unattended_stats.fail_streak] : null,
       aprs: approvals.map((x) => [x.id, x.action, x.risk, x.command, x.diff]),
       jobs: runningJobs.map((j) => [j.id, j.command]),
       ws: (st.status?.workspaces || []).map((w) => [
@@ -1863,6 +1972,10 @@
               <span class="badge">${esc(a.workspace_id || "bridge")}</span>
               <span class="badge risk-${esc(a.risk || "unknown")}">${esc(a.risk || "ask")}</span>
               <span class="apr-stack-cmd">${esc(summary)}</span>
+              <span class="apr-stack-actions">
+                <button class="stack-mini-btn ok" type="button" title="允许此项" data-decide="${esc(a.id)}" data-opt="allow_once" ${busyId === a.id || batchBusy ? "disabled" : ""}>✓</button>
+                <button class="stack-mini-btn no" type="button" title="拒绝此项" data-decide="${esc(a.id)}" data-opt="deny" ${busyId === a.id || batchBusy ? "disabled" : ""}>×</button>
+              </span>
             </div>
           `;
         })
@@ -1920,9 +2033,12 @@
       const m = Math.floor((sec % 3600) / 60);
       return h > 0 ? `${h}h${String(m).padStart(2, "0")}m` : `${m}m`;
     })();
+    const uStats = st.status?.unattended_stats;
+    const uStatsText =
+      execMode === "unattended" && uStats ? ` · 命令 ${uStats.commands}/${uStats.max_commands}` : "";
     const modeIdleBadge =
       execMode === "unattended"
-        ? `<span class="inline-row" style="color:#fcd34d;">${SVG_ICO.zap}<span>无人值守运行中${unattendedLeft ? ` · 剩余 ${unattendedLeft}` : ""}</span></span>`
+        ? `<span class="inline-row" style="color:#fcd34d;">${SVG_ICO.zap}<span>无人值守${unattendedLeft ? ` · ${unattendedLeft}` : ""}${uStatsText}</span></span>`
         : execMode === "sota"
         ? `<span class="inline-row" style="color:#a5b4fc;">${SVG_ICO.zap}<span>SOTA 自治模式运行中</span></span>`
         : `<span>当前没有待审批请求或运行中命令</span>`;
@@ -1965,12 +2081,21 @@
       `;
     }
 
+    const modeBarHTML = `
+      <div class="mode-bar" role="group" aria-label="快捷切换执行模式">
+        <button class="mode-chip ${execMode === "standard" ? "active" : ""}" type="button" data-set-mode="standard">标准</button>
+        <button class="mode-chip ${execMode === "sota" ? "active" : ""}" type="button" data-set-mode="sota">SOTA</button>
+        <button class="mode-chip ${execMode === "unattended" ? "active unattended" : ""}" type="button" data-set-mode="unattended">${execMode === "unattended" ? `无人值守${unattendedLeft ? ` ${unattendedLeft}` : ""}` : "无人值守 4h"}</button>
+      </div>
+    `;
+
     islandBody.innerHTML = `
       ${aprCards}
       ${jobsHTML}
       ${emptyHint}
       ${metricsHTML}
       ${wsBarHTML}
+      ${modeBarHTML}
       <div class="quick-grid">
         <button class="btn btn-secondary" id="btn-refresh" type="button"><span class="inline-row">${SVG_ICO.refresh}<span>刷新状态</span></span></button>
         <button class="btn btn-primary" id="btn-open-panel" type="button"><span class="inline-row">${SVG_ICO.panel}<span>控制台</span></span></button>
