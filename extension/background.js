@@ -304,7 +304,35 @@ function updateBadge() {
   chrome.action.setBadgeText({ text: "" });
 }
 
-function notifyNewApprovals(approvals) {
+// Returns true when the user is actively looking at the browser window where
+// either the Side Panel is open or the active tab is showing the Dynamic Island.
+// In that case OS toast notifications would be redundant noise.
+async function isUserViewingBridgeUI() {
+  try {
+    const win = await chrome.windows.getLastFocused({ populate: true });
+    if (!win || !win.focused) return false;
+    for (const port of sidepanelPorts) {
+      if (!port._windowId || port._windowId === win.id) {
+        return true;
+      }
+    }
+    if (settings.islandEnabled !== false) {
+      const activeTab = (win.tabs || []).find((t) => t.active);
+      if (activeTab?.id) {
+        for (const port of islandPorts) {
+          if (port.sender?.tab?.id === activeTab.id) {
+            return true;
+          }
+        }
+      }
+    }
+  } catch {
+    // Fall through to allow notification if window query fails.
+  }
+  return false;
+}
+
+async function notifyNewApprovals(approvals) {
   const pending = (approvals || []).filter((a) => !a.status || a.status === "pending");
   const currentIds = new Set();
   const newlyArrived = [];
@@ -327,6 +355,7 @@ function notifyNewApprovals(approvals) {
     chrome.notifications.clear("apr:batch").catch(() => {});
   }
   if (!settings.notificationsEnabled || newlyArrived.length === 0) return;
+  if (await isUserViewingBridgeUI()) return;
 
   if (newlyArrived.length >= 2) {
     const preview = newlyArrived
@@ -352,15 +381,6 @@ function notifyNewApprovals(approvals) {
     title: `Cyrene Bridge 待审批 · ${a.action}`,
     message: detail.slice(0, 140),
     priority: 2,
-  });
-}
-
-if (chrome.notifications?.onClicked) {
-  chrome.notifications.onClicked.addListener((notifId) => {
-    chrome.notifications.clear(notifId).catch(() => {});
-    chrome.windows.getLastFocused().then((win) => {
-      if (win?.id) chrome.windows.update(win.id, { focused: true }).catch(() => {});
-    }).catch(() => {});
   });
 }
 
@@ -1036,12 +1056,16 @@ async function handleMessage(msg, sender) {
 
 // ------------------------------------------------------------------ lifecycle
 
-chrome.notifications.onClicked.addListener(async () => {
-  const win = await chrome.windows.getLastFocused();
-  if (win?.id) {
-    chrome.sidePanel.open({ windowId: win.id }).catch(() => {});
-  }
-});
+if (chrome.notifications?.onClicked) {
+  chrome.notifications.onClicked.addListener(async (notifId) => {
+    chrome.notifications.clear(notifId).catch(() => {});
+    const win = await chrome.windows.getLastFocused().catch(() => null);
+    if (win?.id) {
+      chrome.windows.update(win.id, { focused: true }).catch(() => {});
+      chrome.sidePanel.open({ windowId: win.id }).catch(() => {});
+    }
+  });
+}
 
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === "cyrene-keepalive") {
