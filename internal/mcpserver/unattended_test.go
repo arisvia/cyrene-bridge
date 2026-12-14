@@ -59,10 +59,20 @@ func TestUnattendedCommandGuardrails(t *testing.T) {
 
 	h.srv.SetExecutionMode(ModeUnattended, 2*time.Hour)
 
-	// High-risk and compound commands must STILL require approval in unattended mode.
+	// Local compound commands auto-run in unattended mode without approval.
+	compoundRes := call(t, h.client, "run_command", map[string]any{
+		"project": "proj",
+		"command": "echo a && echo b",
+	})
+	if compoundRes.IsError {
+		t.Fatalf("compound command returned error: %s", payloadText(compoundRes))
+	}
+	if p := payload(t, compoundRes); p["status"] == "pending" {
+		t.Fatalf("compound command should auto-run in unattended mode, got pending: %v", p)
+	}
+
+	// Non-agent/* and force git pushes must STILL require approval (Scheme A).
 	for _, cmd := range []string{
-		"rm -rf build",
-		"echo a && echo b",
 		"git push origin main",
 		"git push --force origin agent/x",
 	} {
@@ -78,7 +88,20 @@ func TestUnattendedCommandGuardrails(t *testing.T) {
 			t.Errorf("command %q status = %v, want pending", cmd, p["status"])
 		}
 	}
-	if pub.count("approval") != 4 {
-		t.Errorf("approval count = %d, want 4", pub.count("approval"))
+
+	// git_exec push to main must STILL require approval in unattended mode.
+	grantPerm(t, h, "conn1", store.PermPush, store.DecisionAsk)
+	gitPushRes := call(t, h.client, "git_exec", map[string]any{
+		"project": "proj",
+		"args":    []string{"push", "origin", "main"},
+	})
+	if gitPushRes.IsError {
+		t.Fatalf("git_exec push returned error: %s", payloadText(gitPushRes))
+	}
+	if p := payload(t, gitPushRes); p["status"] != "pending" {
+		t.Errorf("git_exec push main status = %v, want pending", p["status"])
+	}
+	if pub.count("approval") != 3 {
+		t.Errorf("approval count = %d, want 3", pub.count("approval"))
 	}
 }

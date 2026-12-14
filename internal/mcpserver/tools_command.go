@@ -185,15 +185,14 @@ func (s *Server) handleRunCommand(ctx context.Context, req *mcp.CallToolRequest,
 		}, dir, analysis, started, via), nil, nil
 	}
 
-	// Unattended mode additionally auto-runs Scheme A `agent/*` branch pushes
-	// and non-destructive local unknown commands, while keeping high-risk,
-	// compound shell chains, and non-`agent/*` git pushes gated by approval.
-	if s.UnattendedMode() && analysis.Level != cmdrisk.LevelHigh && analysis.Level != cmdrisk.LevelCompound {
-		if cmdrisk.IsSafeAgentBranchPush(command) || (!cmdrisk.IsGitPush(command) && analysis.Level == cmdrisk.LevelUnknown) {
-			return s.runApprovedCommand(ctx, connID, in.Project, runCommandPayload{
-				Command: command, Cwd: in.Cwd, Timeout: in.Timeout, Background: in.Background,
-			}, dir, analysis, started, "unattended"), nil, nil
-		}
+	// Unattended mode auto-runs all local commands (including compound chains
+	// and elevated tools) plus Scheme A `agent/*` branch pushes, protected by
+	// the TTL window and failure/command circuit breaker. Only non-`agent/*`
+	// or forced `git push` remains gated by approval.
+	if s.UnattendedMode() && (!cmdrisk.IsGitPush(command) || cmdrisk.IsSafeAgentBranchPush(command)) {
+		return s.runApprovedCommand(ctx, connID, in.Project, runCommandPayload{
+			Command: command, Cwd: in.Cwd, Timeout: in.Timeout, Background: in.Background,
+		}, dir, analysis, started, "unattended"), nil, nil
 	}
 
 	if g.decision == policy.Allow {
@@ -487,7 +486,7 @@ func (s *Server) handleRunTask(ctx context.Context, req *mcp.CallToolRequest, in
 	// the registry buys is that there is no string to compose and no shell to
 	// read it.
 	autoAllowTask := (s.SOTAMode() && analysis.Level == cmdrisk.LevelSafe) ||
-		(s.UnattendedMode() && analysis.Level != cmdrisk.LevelHigh && analysis.Level != cmdrisk.LevelCompound)
+		s.UnattendedMode()
 	if g.decision != policy.Allow && !autoAllowTask {
 		res, err := s.requestApproval(ctx, connID, in.Project, g, approvalRequest{
 			Action:  tool,

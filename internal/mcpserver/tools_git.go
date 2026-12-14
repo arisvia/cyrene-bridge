@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/arisvia/cyrene-bridge/internal/cmdrisk"
 	"github.com/arisvia/cyrene-bridge/internal/policy"
 	"github.com/arisvia/cyrene-bridge/internal/store"
 	"github.com/arisvia/cyrene-bridge/internal/workspace"
@@ -481,11 +482,27 @@ func (s *Server) handleGitExec(ctx context.Context, req *mcp.CallToolRequest, in
 		return toolError(tool, err), nil, nil
 	}
 
-	if g.decision == policy.Allow {
+	// In Unattended mode (Scheme A), auto-allow all git operations and
+	// non-forced pushes to `agent/*` branches; keep main/master and forced
+	// pushes gated by approval.
+	unattendedAuto := false
+	if s.UnattendedMode() {
+		if sub != "push" || cmdrisk.IsSafeAgentBranchPush("git "+strings.Join(in.Args, " ")) {
+			unattendedAuto = true
+		}
+	}
+
+	if g.decision == policy.Allow || unattendedAuto {
 		out, err := execGit(ctx, g.guard.Root(), in.Args)
 		if err != nil {
+			if unattendedAuto {
+				s.recordUnattendedCommand(true)
+			}
 			s.auditRisk(ctx, connID, in.Project, tool, permKey, "high", "sub="+sub, "error", "")
 			return toolError(tool, err), nil, nil
+		}
+		if unattendedAuto {
+			s.recordUnattendedCommand(out.ExitCode != 0)
 		}
 		s.auditRisk(ctx, connID, in.Project, tool, permKey, "high", "sub="+sub, "executed", "")
 		return jsonResult(out, false), nil, nil

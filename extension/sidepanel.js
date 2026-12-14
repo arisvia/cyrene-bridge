@@ -1354,7 +1354,7 @@ function renderExecutionMode(status) {
       telRow.classList.add("hidden");
     }
     desc.innerHTML =
-      "自动放行写入、可恢复删除、常规开发命令及 <code>agent/*</code> 分支推送（方案 A）；高危命令、复合管道、强推及主分支推送仍拦截，到期或连续失败自动熔断。";
+      "自动放行写入、可恢复删除、所有本地命令与组合管道及 <code>agent/*</code> 分支推送（方案 A）；仅强推与主分支推送仍拦截，到期或连续失败自动熔断。";
     updateUnattendedCountdown();
     if (!unattendedTimer) {
       unattendedTimer = setInterval(updateUnattendedCountdown, 1000);
