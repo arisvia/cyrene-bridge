@@ -1923,7 +1923,7 @@
 
     if (!st.connected) {
       islandBody.innerHTML = `
-        <div class="err-msg">${esc(st.error || "未检测到本地 cyrene-bridge 进程")}</div>
+        <div class="err-msg">${esc(st.error || "后端未连接")}</div>
         <div class="quick-grid">
           <button class="btn btn-secondary" id="btn-refresh" type="button">重试连接</button>
           <button class="btn btn-primary" id="btn-open-panel" type="button">打开侧边控制台</button>
@@ -1935,7 +1935,7 @@
     if (!st.authenticated) {
       islandBody.innerHTML = `
         <form class="login-form" id="island-login-form">
-          <input class="input" id="island-pw" type="password" placeholder="输入面板密码登录…" autocomplete="current-password" required />
+          <input class="input" id="island-pw" type="password" placeholder="面板密码" autocomplete="current-password" required />
           <button class="btn btn-primary" type="submit">登录</button>
         </form>
         <div class="err-msg" id="island-err">${esc(st.error || "")}</div>
@@ -2063,8 +2063,8 @@
       execMode === "unattended"
         ? `<span class="inline-row" style="color:#fcd34d;">${SVG_ICO.zap}<span>无人值守${unattendedLeft ? ` · ${unattendedLeft}` : ""}${uStatsText}</span></span>`
         : execMode === "sota"
-        ? `<span class="inline-row" style="color:#a5b4fc;">${SVG_ICO.zap}<span>SOTA 自治模式运行中</span></span>`
-        : `<span>当前没有待审批请求或运行中命令</span>`;
+        ? `<span class="inline-row" style="color:#a5b4fc;">${SVG_ICO.zap}<span>SOTA 自治中</span></span>`
+        : `<span>空闲中</span>`;
     const emptyHint =
       !approvals.length && !runningJobs.length
         ? `<div class="idle-hint">${modeIdleBadge}<span>${st.status?.workspaces?.length || 0} 个工作区就绪</span></div>`
@@ -2209,10 +2209,10 @@
       const h = Math.floor(sec / 3600);
       const m = Math.floor((sec % 3600) / 60);
       sotaPill.textContent = u ? `无人值守 · ${h > 0 ? `${h}h${String(m).padStart(2, "0")}m` : `${m}m`}` : "无人值守";
-      sotaPill.title = "无人值守模式已开启（临时分支方案 A）";
+      sotaPill.title = "无人值守模式";
     } else {
       sotaPill.textContent = "SOTA";
-      sotaPill.title = "SOTA 自治模式已开启";
+      sotaPill.title = "SOTA 自治模式";
     }
     pillTitle.textContent = title;
     pillSub.textContent = sub;

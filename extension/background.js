@@ -672,22 +672,22 @@ function handleSSEEvent(eventName, payload) {
     const on = Boolean(payload?.enabled);
     setTemporaryMood(
       on ? "cache_proud" : "thinking",
-      on ? "SOTA 自治模式已开启" : "已切回标准审批模式",
+      on ? "已开启 SOTA 自治" : "已切回标准模式",
       2800
     );
   } else if (eventName === "execution_mode") {
     const mode = payload?.mode || "standard";
     const reason = String(payload?.reason || "");
     if (reason === "expired") {
-      setTemporaryMood("thinking", "无人值守已到期，自动切回标准模式", 3600);
+      setTemporaryMood("thinking", "无人值守已到期，已切回标准", 3600);
     } else if (reason.startsWith("circuit_breaker")) {
-      setTemporaryMood("context_warn", "无人值守触发熔断保护，已切回标准模式", 4200);
+      setTemporaryMood("context_warn", "无人值守触发熔断，已切回标准", 4200);
     } else if (mode === "unattended") {
-      setTemporaryMood("cache_proud", "无人值守模式已开启", 3000);
+      setTemporaryMood("cache_proud", "已开启无人值守", 3000);
     } else if (mode === "sota") {
-      setTemporaryMood("cache_proud", "SOTA 自治模式已开启", 2800);
+      setTemporaryMood("cache_proud", "已开启 SOTA 自治", 2800);
     } else {
-      setTemporaryMood("thinking", "已切回标准审批模式", 2600);
+      setTemporaryMood("thinking", "已切回标准模式", 2600);
     }
   }
 
@@ -827,7 +827,7 @@ async function handleMessage(msg, sender) {
       const on = Boolean(res?.enabled);
       setTemporaryMood(
         on ? "cache_proud" : "thinking",
-        on ? "SOTA 自治模式已开启" : "已切回标准审批模式",
+        on ? "已开启 SOTA 自治" : "已切回标准模式",
         2800
       );
       await refreshAll();
@@ -844,11 +844,11 @@ async function handleMessage(msg, sender) {
       });
       const mode = res?.mode || "standard";
       if (mode === "unattended") {
-        setTemporaryMood("cache_proud", "无人值守模式已开启（临时分支方案 A）", 3200);
+        setTemporaryMood("cache_proud", "已开启无人值守", 3200);
       } else if (mode === "sota") {
-        setTemporaryMood("cache_proud", "SOTA 自治模式已开启", 2800);
+        setTemporaryMood("cache_proud", "已开启 SOTA 自治", 2800);
       } else {
-        setTemporaryMood("thinking", "已切回标准审批模式", 2400);
+        setTemporaryMood("thinking", "已切回标准模式", 2400);
       }
       await refreshAll();
       return res;

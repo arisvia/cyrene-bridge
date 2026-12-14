@@ -247,7 +247,7 @@ function renderState() {
 function renderApprovals(list) {
   const el = document.getElementById("approvals-list");
   if (!list.length) {
-    el.innerHTML = `<div class="card muted small">当前没有待审批请求，一切安好。</div>`;
+    el.innerHTML = `<div class="card muted small">暂无待审批请求。</div>`;
     return;
   }
   const batchBar =
@@ -354,8 +354,8 @@ function renderPairing(status) {
 
   const until = status?.pairing?.open_until;
   document.getElementById("pairing-status-text").textContent = open
-    ? `配对窗口已开启，截止 ${fmtTime(until)}。`
-    : "配对窗口已关闭，新客户端无法发起配对。";
+    ? `已开启 · 截止 ${fmtTime(until)}`
+    : "已关闭";
 
   const pending = status?.pairings || [];
   const box = document.getElementById("pending-pairings");
@@ -413,7 +413,7 @@ function renderConnections(conns) {
   bindCopyChips(el);
   el.querySelectorAll("[data-revoke-conn]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      if (!confirm("确定撤销此连接？正在运行的命令也会被立即终止。")) return;
+      if (!confirm("撤销此连接并终止其运行中的命令？")) return;
       rpc({ type: "REVOKE_CONNECTION", connection_id: btn.getAttribute("data-revoke-conn") })
         .then(() => showToast("已撤销连接"))
         .catch((e) => showToast(e.message));
@@ -466,7 +466,7 @@ function renderWorkspaces(list) {
   el.querySelectorAll("[data-remove-ws]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const id = btn.getAttribute("data-remove-ws");
-      if (!confirm(`确定移除工作区「${id}」？\n（仅取消注册并停止其后台命令，不会删除本地目录文件）`)) return;
+      if (!confirm(`移除工作区「${id}」？（不删除本地文件）`)) return;
       rpc({ type: "REMOVE_WORKSPACE", id })
         .then(() => showToast(`已移除工作区 ${id}`))
         .catch((e) => showToast(`移除失败：${e.message}`));
@@ -678,7 +678,7 @@ function renderEnvVars(vars) {
   const el = document.getElementById("env-list");
   if (!el) return;
   if (!vars.length) {
-    el.innerHTML = `<div class="muted small">尚未配置环境变量。添加 GH_TOKEN 后，命令可直接调用 GitHub CLI / API，输出会自动脱敏。</div>`;
+    el.innerHTML = `<div class="muted small">暂无环境变量（自动脱敏注入）。</div>`;
     return;
   }
   el.innerHTML = vars
@@ -720,7 +720,7 @@ function renderPolicies(status) {
   const rawPolicies = status?.policies;
 
   if (!conns.length || !workspaces.length) {
-    el.innerHTML = `<div class="card muted small">需要至少 1 个已配对连接和 1 个已注册工作区。</div>`;
+    el.innerHTML = `<div class="card muted small">请先完成设备配对并注册工作区。</div>`;
     return;
   }
 
@@ -861,7 +861,7 @@ function renderPolicies(status) {
 function renderJobs(jobs) {
   const el = document.getElementById("jobs-list");
   if (!jobs.length) {
-    el.innerHTML = `<div class="card muted small">还没有命令执行记录。</div>`;
+    el.innerHTML = `<div class="card muted small">暂无命令记录。</div>`;
     return;
   }
   el.innerHTML = jobs
@@ -995,7 +995,7 @@ async function loadPrefixes() {
     }
   }
   if (!rows.length) {
-    box.innerHTML = `<div class="muted small">当前没有已保存的命令前缀白名单。</div>`;
+    box.innerHTML = `<div class="muted small">暂无允许前缀。</div>`;
     return;
   }
   box.innerHTML = rows
@@ -1043,7 +1043,7 @@ async function loadTasks() {
     const data = await rpc({ type: "TASKS_GET", workspace_id: wsId });
     currentTasksList = Array.isArray(data?.tasks) ? data.tasks : [];
     if (!currentTasksList.length) {
-      box.innerHTML = `<div class="muted small">该工作区尚未注册预定义任务。</div>`;
+      box.innerHTML = `<div class="muted small">暂无预注册任务。</div>`;
       return;
     }
     box.innerHTML = currentTasksList
@@ -1336,12 +1336,12 @@ function renderExecutionMode(status) {
     if (telRow && stats) {
       telRow.classList.remove("hidden");
       telRow.classList.toggle("warn", stats.fail_streak >= 3 || stats.commands >= stats.max_commands - 10);
-      telRow.innerHTML = `<span>熔断预算 · 命令 <strong class="mono">${stats.commands}/${stats.max_commands}</strong></span><span>连续失败 <strong class="mono">${stats.fail_streak}/${stats.max_failures}</strong></span>`;
+      telRow.innerHTML = `<span>命令 <strong class="mono">${stats.commands}/${stats.max_commands}</strong></span><span>连续失败 <strong class="mono">${stats.fail_streak}/${stats.max_failures}</strong></span>`;
     } else if (telRow) {
       telRow.classList.add("hidden");
     }
     desc.innerHTML =
-      "自动放行写入、可恢复删除、所有本地命令与组合管道及 <code>agent/*</code> 分支推送（方案 A）；仅强推与主分支推送仍拦截，到期或连续失败自动熔断。";
+      "自动放行本地操作及 <code>agent/*</code> 推送；主分支与强推仍需确认，到期或连续失败自动切回。";
     updateUnattendedCountdown();
     if (!unattendedTimer) {
       unattendedTimer = setInterval(updateUnattendedCountdown, 1000);
@@ -1352,14 +1352,14 @@ function renderExecutionMode(status) {
     ttlRow.classList.add("hidden");
     if (telRow) telRow.classList.add("hidden");
     desc.innerHTML =
-      "自动放行工作区写入与安全构建/测试命令（如 <code>go test</code>、<code>npm test</code>），高危、复合、删除及推送操作仍需确认。";
+      "自动放行写入与安全测试命令，删除、推送及高危命令仍需确认。";
     updateUnattendedCountdown();
   } else {
     badge.textContent = "标准";
     badge.className = "pill-badge hidden";
     ttlRow.classList.add("hidden");
     if (telRow) telRow.classList.add("hidden");
-    desc.textContent = "所有写入、删除、推送与本地命令均需手动审批确认。";
+    desc.textContent = "写入、删除、推送与命令均需审批。";
     updateUnattendedCountdown();
   }
 }
@@ -1373,10 +1373,10 @@ async function switchExecutionMode(mode, ttlMinutes) {
     });
     const label =
       mode === "unattended"
-        ? `无人值守模式已开启（${Math.round((ttlMinutes || selectedUnattendedTTL) / 60)}h）`
+        ? `已开启无人值守（${Math.round((ttlMinutes || selectedUnattendedTTL) / 60)}h）`
         : mode === "sota"
-        ? "SOTA 自治模式已开启"
-        : "已切回标准审批模式";
+        ? "已开启 SOTA 自治"
+        : "已切回标准模式";
     showToast(label);
   } catch (err) {
     showToast(`切换失败：${err.message}`);
@@ -1426,7 +1426,7 @@ document.getElementById("pairing-approve-form").addEventListener("submit", async
   try {
     await rpc({ type: "PAIRING_APPROVE", code });
     input.value = "";
-    showToast("配对已批准！请到「权限 & 工作区」授予权限");
+    showToast("已批准配对，请前往「权限 & 工作区」授权");
   } catch (err) {
     showToast(`配对失败：${err.message}`);
   }
@@ -1462,7 +1462,7 @@ document.getElementById("add-ws-form").addEventListener("submit", async (e) => {
   const path = document.getElementById("ws-path").value.trim();
   const is_default = document.getElementById("ws-default").checked;
   if (!/^([A-Za-z]:[\\/]|\/)/.test(path)) {
-    showToast("请填写完整绝对路径（如 C:\\Code\\cyrene-gateway）");
+    showToast("请填写本地绝对路径");
     document.getElementById("ws-path").focus();
     return;
   }
