@@ -214,6 +214,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     started_at    INTEGER NOT NULL,
     ended_at      INTEGER
 );
+CREATE INDEX IF NOT EXISTS idx_jobs_started ON jobs(started_at DESC);
 
 CREATE TABLE IF NOT EXISTS audit (
     id             INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -230,6 +231,7 @@ CREATE TABLE IF NOT EXISTS audit (
     exit_code      INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_audit_at ON audit(at DESC);
+CREATE INDEX IF NOT EXISTS idx_audit_ws_at ON audit(workspace_id, at DESC);
 
 CREATE TABLE IF NOT EXISTS trash (
     id           TEXT PRIMARY KEY,
@@ -238,6 +240,8 @@ CREATE TABLE IF NOT EXISTS trash (
     trash_path   TEXT NOT NULL,
     deleted_at   INTEGER NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_trash_ws_del ON trash(workspace_id, deleted_at DESC);
+CREATE INDEX IF NOT EXISTS idx_trash_del ON trash(deleted_at DESC);
 
 CREATE TABLE IF NOT EXISTS env_vars (
     scope      TEXT NOT NULL DEFAULT '',
@@ -510,6 +514,27 @@ func (s *Store) ListPolicies(ctx context.Context, connectionID string) ([]Policy
 			return nil, err
 		}
 		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+// ListAllPolicies returns every grant grouped by connection_id in a single query.
+func (s *Store) ListAllPolicies(ctx context.Context) (map[string][]Policy, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT connection_id, workspace_id, revision, read, write, "delete", push, command, granted_at, updated_at
+		FROM policies ORDER BY connection_id, workspace_id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string][]Policy)
+	for rows.Next() {
+		var p Policy
+		if err := rows.Scan(&p.ConnectionID, &p.WorkspaceID, &p.Revision, &p.Read, &p.Write,
+			&p.Delete, &p.Push, &p.Command, &p.GrantedAt, &p.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out[p.ConnectionID] = append(out[p.ConnectionID], p)
 	}
 	return out, rows.Err()
 }
@@ -952,13 +977,26 @@ func (s *Store) ListConnections(ctx context.Context) ([]Connection, error) {
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	for i := range out {
-		ps, err := s.ListPolicies(ctx, out[i].ID)
+	if len(out) > 0 {
+		pRows, err := s.db.QueryContext(ctx,
+			`SELECT connection_id, workspace_id FROM policies ORDER BY connection_id, workspace_id`)
 		if err != nil {
 			return nil, err
 		}
-		for _, p := range ps {
-			out[i].Workspaces = append(out[i].Workspaces, p.WorkspaceID)
+		defer pRows.Close()
+		byConn := make(map[string][]string, len(out))
+		for pRows.Next() {
+			var cid, wid string
+			if err := pRows.Scan(&cid, &wid); err != nil {
+				return nil, err
+			}
+			byConn[cid] = append(byConn[cid], wid)
+		}
+		if err := pRows.Err(); err != nil {
+			return nil, err
+		}
+		for i := range out {
+			out[i].Workspaces = byConn[out[i].ID]
 		}
 	}
 	return out, nil

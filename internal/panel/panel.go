@@ -356,17 +356,20 @@ func (p *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusInternalServerError, "unavailable", "workspaces unreadable")
 		return
 	}
-	policies := map[string][]store.Policy{}
-	for _, c := range conns {
-		list, err := p.store.ListPolicies(ctx, c.ID)
+	policies := make(map[string][]store.Policy, len(conns))
+	if len(conns) > 0 {
+		allPolicies, err := p.store.ListAllPolicies(ctx)
 		if err != nil {
 			fail(w, http.StatusInternalServerError, "unavailable", "policies unreadable")
 			return
 		}
-		if list == nil {
-			list = []store.Policy{}
+		for _, c := range conns {
+			list := allPolicies[c.ID]
+			if list == nil {
+				list = []store.Policy{}
+			}
+			policies[c.ID] = list
 		}
-		policies[c.ID] = list
 	}
 	// nil slices would serialise as null; the panel expects arrays.
 	if pairings == nil {

@@ -1282,11 +1282,24 @@
     return window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches;
   }
 
-  function applyIslandTheme(st) {
+  let lastIslandThemePref = null;
+  let lastIslandIsLight = null;
+  let themeCheckTick = 0;
+
+  function applyIslandTheme(st, forceCheck = true) {
     const pref = st?.settings?.theme || "auto";
+    const prefChanged = pref !== lastIslandThemePref;
+    if (!forceCheck && !prefChanged) {
+      if (pref !== "auto") return;
+      if (++themeCheckTick % 8 !== 0) return;
+    }
+    lastIslandThemePref = pref;
     const isLight = pref === "light" ? true : pref === "dark" ? false : detectPageIsLight();
-    islandLayer.classList.toggle("light-theme", isLight);
-    mascotFloat.classList.toggle("light-theme", isLight);
+    if (isLight !== lastIslandIsLight) {
+      lastIslandIsLight = isLight;
+      islandLayer.classList.toggle("light-theme", isLight);
+      mascotFloat.classList.toggle("light-theme", isLight);
+    }
   }
 
   // Strictly local in-memory Gemini Web metrics (never persisted or sent to backend).
@@ -1385,7 +1398,7 @@
   let lastUnattendedMin = -1;
   setInterval(() => {
     if (!currentState || document.hidden) return;
-    applyIslandTheme(currentState);
+    applyIslandTheme(currentState, false);
     const enabled = currentState.settings?.thinkingDetectEnabled !== false;
     const metricsOn = currentState.settings?.metricsEnabled !== false;
     const next = enabled || metricsOn ? detectGeminiGenerating() : false;

@@ -150,11 +150,24 @@ sysLightMQ.addEventListener("change", () => {
 });
 applyTheme("auto");
 
+// Memoize serialized section inputs so frequent state pushes (e.g. petMessage /
+// activity / heartbeat updates) do not rebuild unchanged DOM subtrees.
+const lastRenderKeys = Object.create(null);
+function renderChanged(key, value) {
+  const sig = JSON.stringify(value);
+  if (lastRenderKeys[key] === sig) return false;
+  lastRenderKeys[key] = sig;
+  return true;
+}
+
 function renderState() {
   if (!appState) return;
 
   // Settings sync
-  document.getElementById("input-bridge-url").value = appState.bridgeUrl || "";
+  const urlInput = document.getElementById("input-bridge-url");
+  if (document.activeElement !== urlInput) {
+    urlInput.value = appState.bridgeUrl || "";
+  }
   syncQuickToggle("btn-toggle-island", appState.settings?.islandEnabled !== false, "灵动岛");
   syncQuickToggle("btn-toggle-pet", appState.settings?.petEnabled !== false, "Gemini-chan 桌宠");
   document.getElementById("chk-thinking").checked = appState.settings?.thinkingDetectEnabled !== false;
@@ -211,14 +224,24 @@ function renderState() {
   // Execution mode card sync (standard / sota / unattended)
   renderExecutionMode(appState.status);
 
-  renderApprovals(approvals);
-  renderPairing(appState.status);
-  renderConnections(appState.status?.connections || []);
-  renderWorkspaces(appState.status?.workspaces || []);
-  syncGitAndEnvWorkspaceSelectors(appState.status?.workspaces || []);
-  renderPolicies(appState.status);
-  renderJobs(appState.jobs || []);
-  syncAuditWorkspaceFilter(appState.status?.workspaces || []);
+  const workspaces = appState.status?.workspaces || [];
+  const connections = appState.status?.connections || [];
+  const jobs = appState.jobs || [];
+
+  if (renderChanged("approvals", approvals)) renderApprovals(approvals);
+  if (renderChanged("pairing", [appState.status?.pairing, appState.status?.public_url, appState.status?.local_url])) {
+    renderPairing(appState.status);
+  }
+  if (renderChanged("connections", connections)) renderConnections(connections);
+  if (renderChanged("workspaces", workspaces)) {
+    renderWorkspaces(workspaces);
+    syncAuditWorkspaceFilter(workspaces);
+  }
+  if (renderChanged("selectors", [workspaces, connections])) {
+    syncGitAndEnvWorkspaceSelectors(workspaces);
+  }
+  if (renderChanged("policies", [appState.status?.policies, workspaces, connections])) renderPolicies(appState.status);
+  if (renderChanged("jobs", jobs)) renderJobs(jobs);
 }
 
 function renderApprovals(list) {
@@ -468,81 +491,50 @@ function renderWorkspaces(list) {
 
 let activePermSubTab = "ws-perms";
 
+function syncSelectOptions(id, items, { emptyLabel, allLabel, defaultValue } = {}) {
+  const sel = document.getElementById(id);
+  if (!sel) return;
+  const prev = sel.value;
+  let html = "";
+  if (allLabel !== undefined) {
+    html =
+      `<option value="">${esc(allLabel)}</option>` +
+      items.map((it) => `<option value="${esc(it.value)}">${esc(it.label)}</option>`).join("");
+  } else if (items.length) {
+    html = items.map((it) => `<option value="${esc(it.value)}">${esc(it.label)}</option>`).join("");
+  } else {
+    html = `<option value="">${esc(emptyLabel || "无")}</option>`;
+  }
+  if (sel.innerHTML !== html) {
+    sel.innerHTML = html;
+  }
+  if (prev && items.some((it) => it.value === prev)) {
+    sel.value = prev;
+  } else if (allLabel !== undefined) {
+    sel.value = "";
+  } else if (defaultValue) {
+    sel.value = defaultValue;
+  }
+}
+
 function syncGitAndEnvWorkspaceSelectors(workspaces) {
-  const gitSel = document.getElementById("git-ws-select");
-  if (gitSel) {
-    const prev = gitSel.value;
-    const def = workspaces.find((w) => w.is_default)?.id || workspaces[0]?.id || "";
-    gitSel.innerHTML = workspaces.length
-      ? workspaces.map((w) => `<option value="${esc(w.id)}">${esc(w.id)}</option>`).join("")
-      : `<option value="">无工作区</option>`;
-    if (prev && workspaces.some((w) => w.id === prev)) {
-      gitSel.value = prev;
-    } else if (def) {
-      gitSel.value = def;
-    }
-  }
-  const envSel = document.getElementById("env-scope");
-  if (envSel) {
-    const prev = envSel.value;
-    envSel.innerHTML =
-      `<option value="">全局</option>` +
-      workspaces.map((w) => `<option value="${esc(w.id)}">${esc(w.id)}</option>`).join("");
-    if (prev && workspaces.some((w) => w.id === prev)) {
-      envSel.value = prev;
-    }
-  }
-  const trashSel = document.getElementById("trash-ws-select");
-  if (trashSel) {
-    const prev = trashSel.value;
-    trashSel.innerHTML =
-      `<option value="">全部工作区</option>` +
-      workspaces.map((w) => `<option value="${esc(w.id)}">${esc(w.id)}</option>`).join("");
-    if (prev && workspaces.some((w) => w.id === prev)) {
-      trashSel.value = prev;
-    }
-  }
-  const prefixWsSel = document.getElementById("prefix-ws-select");
-  if (prefixWsSel) {
-    const prev = prefixWsSel.value;
-    const def = workspaces.find((w) => w.is_default)?.id || workspaces[0]?.id || "";
-    prefixWsSel.innerHTML = workspaces.length
-      ? workspaces.map((w) => `<option value="${esc(w.id)}">${esc(w.id)}</option>`).join("")
-      : `<option value="">无工作区</option>`;
-    if (prev && workspaces.some((w) => w.id === prev)) {
-      prefixWsSel.value = prev;
-    } else if (def) {
-      prefixWsSel.value = def;
-    }
-  }
-  const tasksWsSel = document.getElementById("tasks-ws-select");
-  if (tasksWsSel) {
-    const prev = tasksWsSel.value;
-    const def = workspaces.find((w) => w.is_default)?.id || workspaces[0]?.id || "";
-    tasksWsSel.innerHTML = workspaces.length
-      ? workspaces.map((w) => `<option value="${esc(w.id)}">${esc(w.id)}</option>`).join("")
-      : `<option value="">无工作区</option>`;
-    if (prev && workspaces.some((w) => w.id === prev)) {
-      tasksWsSel.value = prev;
-    } else if (def) {
-      tasksWsSel.value = def;
-    }
-  }
-  const prefixConnSel = document.getElementById("prefix-conn-select");
-  if (prefixConnSel) {
-    const conns = appState?.status?.connections || [];
-    const prev = prefixConnSel.value;
-    prefixConnSel.innerHTML = conns.length
-      ? conns
-          .map((c) => `<option value="${esc(c.id)}">${esc(c.client_name || "MCP")} (${esc(shortId(c.id))})</option>`)
-          .join("")
-      : `<option value="">无连接</option>`;
-    if (prev && conns.some((c) => c.id === prev)) {
-      prefixConnSel.value = prev;
-    } else if (conns[0]?.id) {
-      prefixConnSel.value = conns[0].id;
-    }
-  }
+  const wsItems = workspaces.map((w) => ({ value: w.id, label: w.id }));
+  const defWs = workspaces.find((w) => w.is_default)?.id || workspaces[0]?.id || "";
+  syncSelectOptions("git-ws-select", wsItems, { emptyLabel: "无工作区", defaultValue: defWs });
+  syncSelectOptions("env-scope", wsItems, { allLabel: "全局" });
+  syncSelectOptions("trash-ws-select", wsItems, { allLabel: "全部工作区" });
+  syncSelectOptions("prefix-ws-select", wsItems, { emptyLabel: "无工作区", defaultValue: defWs });
+  syncSelectOptions("tasks-ws-select", wsItems, { emptyLabel: "无工作区", defaultValue: defWs });
+
+  const conns = appState?.status?.connections || [];
+  const connItems = conns.map((c) => ({
+    value: c.id,
+    label: `${c.client_name || "MCP"} (${shortId(c.id)})`,
+  }));
+  syncSelectOptions("prefix-conn-select", connItems, {
+    emptyLabel: "无连接",
+    defaultValue: conns[0]?.id || "",
+  });
 }
 
 function switchPermSubTab(name, focusWsId) {
@@ -938,13 +930,8 @@ function renderJobs(jobs) {
 }
 
 function syncAuditWorkspaceFilter(workspaces) {
-  const sel = document.getElementById("filter-ws");
-  const cur = sel.value;
-  const opts = [`<option value="">全部工作区</option>`].concat(
-    workspaces.map((w) => `<option value="${esc(w.id)}">${esc(w.id)}</option>`)
-  );
-  sel.innerHTML = opts.join("");
-  sel.value = cur;
+  const wsItems = workspaces.map((w) => ({ value: w.id, label: w.id }));
+  syncSelectOptions("filter-ws", wsItems, { allLabel: "全部工作区" });
 }
 
 async function loadAudit() {

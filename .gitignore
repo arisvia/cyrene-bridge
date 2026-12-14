@@ -5,6 +5,7 @@
 # Go
 *.exe
 *.exe~
+*.exe.old
 *.dll
 *.test
 *.out
