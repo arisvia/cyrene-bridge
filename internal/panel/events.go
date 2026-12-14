@@ -77,6 +77,14 @@ func (b *Broadcaster) Publish(eventType string, payload any) {
 	}
 }
 
+// HasSubscribers reports whether at least one SSE client (such as the browser
+// extension or side panel) is currently connected and receiving live events.
+func (b *Broadcaster) HasSubscribers() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return len(b.subs) > 0
+}
+
 // Close drops every subscriber, closes their channels and stops accepting new
 // ones, so SSE handlers return instead of holding http.Server.Shutdown open
 // until it times out. It is idempotent, and after it Subscribe returns nil.

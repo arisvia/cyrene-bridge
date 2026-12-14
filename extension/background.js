@@ -293,7 +293,10 @@ function updateBadge() {
     chrome.action.setBadgeBackgroundColor({ color: "#ef4444" });
     return;
   }
-  if (runningCount > 0) {
+  // In SOTA mode, autonomous commands run without user intervention; keep
+  // numeric badges strictly for real pending approvals so they are never
+  // confused with clickable approvals.
+  if (runningCount > 0 && !state.status?.sota_mode) {
     chrome.action.setBadgeText({ text: String(runningCount) });
     chrome.action.setBadgeBackgroundColor({ color: "#3b82f6" });
     return;
@@ -302,26 +305,63 @@ function updateBadge() {
 }
 
 function notifyNewApprovals(approvals) {
-  if (!settings.notificationsEnabled) return;
+  const pending = (approvals || []).filter((a) => !a.status || a.status === "pending");
   const currentIds = new Set();
-  for (const a of approvals) {
+  const newlyArrived = [];
+  for (const a of pending) {
     currentIds.add(a.id);
     if (!notifiedApprovalIds.has(a.id)) {
       notifiedApprovalIds.add(a.id);
-      const targetStr = (a.targets || []).join(", ") || a.workspace_id || "workspace";
-      const detail = a.command ? a.command : `${a.action} (${targetStr})`;
-      chrome.notifications.create(`apr:${a.id}`, {
-        type: "basic",
-        iconUrl: chrome.runtime.getURL("assets/icons/icon128.png"),
-        title: `Cyrene Bridge 待审批 · ${a.action}`,
-        message: detail.slice(0, 140),
-        priority: 2,
-      });
+      newlyArrived.push(a);
     }
   }
+  // Clear notifications for any approval that has already been decided or expired
+  // so OS notifications stay strictly 1-to-1 with clickable pending approvals.
   for (const id of [...notifiedApprovalIds]) {
-    if (!currentIds.has(id)) notifiedApprovalIds.delete(id);
+    if (!currentIds.has(id)) {
+      notifiedApprovalIds.delete(id);
+      chrome.notifications.clear(`apr:${id}`).catch(() => {});
+    }
   }
+  if (currentIds.size === 0) {
+    chrome.notifications.clear("apr:batch").catch(() => {});
+  }
+  if (!settings.notificationsEnabled || newlyArrived.length === 0) return;
+
+  if (newlyArrived.length >= 2) {
+    const preview = newlyArrived
+      .slice(0, 3)
+      .map((a) => (a.command ? a.command : `${a.action} (${a.workspace_id || "workspace"})`))
+      .join(" · ");
+    chrome.notifications.create("apr:batch", {
+      type: "basic",
+      iconUrl: chrome.runtime.getURL("assets/icons/icon128.png"),
+      title: `Cyrene Bridge · ${pending.length} 项待审批`,
+      message: preview.slice(0, 140),
+      priority: 2,
+    });
+    return;
+  }
+
+  const a = newlyArrived[0];
+  const targetStr = (a.targets || []).join(", ") || a.workspace_id || "workspace";
+  const detail = a.command ? a.command : `${a.action} (${targetStr})`;
+  chrome.notifications.create(`apr:${a.id}`, {
+    type: "basic",
+    iconUrl: chrome.runtime.getURL("assets/icons/icon128.png"),
+    title: `Cyrene Bridge 待审批 · ${a.action}`,
+    message: detail.slice(0, 140),
+    priority: 2,
+  });
+}
+
+if (chrome.notifications?.onClicked) {
+  chrome.notifications.onClicked.addListener((notifId) => {
+    chrome.notifications.clear(notifId).catch(() => {});
+    chrome.windows.getLastFocused().then((win) => {
+      if (win?.id) chrome.windows.update(win.id, { focused: true }).catch(() => {});
+    }).catch(() => {});
+  });
 }
 
 // ------------------------------------------------------------------ refresh & SSE
@@ -524,7 +564,8 @@ function handleToolActivity(payload) {
       active: true,
       ts: lastActivityStartMs,
     };
-    setTemporaryMood(info.mood, info.bubble, 12000, { active: true });
+    const quietSota = Boolean(state.status?.sota_mode);
+    setTemporaryMood(info.mood, info.bubble, 12000, { active: true, pulse: !quietSota });
     return;
   }
 
@@ -587,13 +628,16 @@ function handleSSEEvent(eventName, payload) {
     const action = payload?.action ? ` (${payload.action})` : "";
     setTemporaryMood("context_warn", `收到新的审批请求${action}！`, 3500, { active: true });
   } else if (eventName === "job_started") {
-    setTemporaryMood("running", "正在执行本地命令…", 3500, { active: true });
+    const quietSota = Boolean(state.status?.sota_mode);
+    setTemporaryMood("running", "正在执行本地命令…", 3500, { active: true, pulse: !quietSota });
   } else if (eventName === "job_finished") {
     const ok = payload?.exit_code === 0;
+    const quietSota = Boolean(state.status?.sota_mode);
     setTemporaryMood(
       ok ? "cache_proud" : "error",
       ok ? "命令执行完成！" : `命令退出异常 (${payload?.exit_code ?? "?"})`,
-      3200
+      3200,
+      { pulse: !ok || !quietSota }
     );
   } else if (eventName === "loop_detected") {
     setTemporaryMood("context_danger", "检测到重复工具调用，已拦截", 4000);

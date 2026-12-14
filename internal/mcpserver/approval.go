@@ -34,6 +34,12 @@ type Publisher interface {
 	Publish(eventType string, payload any)
 }
 
+// subscriberChecker is optionally implemented by Publisher to report whether
+// a live SSE client (such as the browser extension) is already subscribed.
+type subscriberChecker interface {
+	HasSubscribers() bool
+}
+
 // Notifier tells the owner, outside the panel, that a decision is waiting.
 // Declaring it here keeps mcpserver from importing the notify package's
 // desktop dependency, the same way Publisher keeps it from the panel.
@@ -202,9 +208,13 @@ func (s *Server) requestApproval(ctx context.Context, connID, project string, g 
 	// The panel's SSE only reaches a tab that is open. A request created while
 	// the browser is in the background would otherwise wait out its TTL with
 	// nobody looking, and the model would be left waiting for an answer that
-	// was never going to come.
+	// was never going to come. When a live SSE client (such as the browser
+	// extension) is already connected, it handles rich notifications and
+	// auto-clearing on its own, so skip the duplicate OS toast here.
 	if s.notifier != nil {
-		s.notifier.ApprovalPending()
+		if sc, ok := s.events.(subscriberChecker); !ok || !sc.HasSubscribers() {
+			s.notifier.ApprovalPending()
+		}
 	}
 	s.auditRisk(ctx, connID, project, req.Action, req.PermKey, req.Risk,
 		fmt.Sprintf("targets=%d", len(req.Targets)), "pending", a.ID)
