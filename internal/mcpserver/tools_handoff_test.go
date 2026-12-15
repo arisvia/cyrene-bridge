@@ -37,7 +37,7 @@ go test ./...
 `
 
 func handoffAbs(h *harness) string {
-	return filepath.Join(h.root, ".agents", "handoff.md")
+	return filepath.Join(h.root, ".agent", "handoff.md")
 }
 
 // newHandoffHarness grants write as ask, which is the state the handoff tool
@@ -125,43 +125,27 @@ func TestWriteHandoffDoesNotOfferAllowAll(t *testing.T) {
 
 // ---------------------------------------------------------------- sections
 
-// A note missing a heading is refused with the list, not written. A reader
-// that finds "## Next" missing cannot tell a finished task from a bad note.
-func TestANoteMissingASectionIsRefused(t *testing.T) {
+// An empty or whitespace-only note is refused without creating a file or
+// approval request, while custom headings are allowed.
+func TestAnEmptyNoteIsRefused(t *testing.T) {
 	h, pub := newHandoffHarness(t)
 
 	res := call(t, h.client, "write_handoff", map[string]any{
 		"project": "proj",
-		"content": "## Goal\nship it\n\n## Done\n- things\n",
+		"content": "   \n\t\n",
 	})
 	if !res.IsError {
-		t.Fatal("an incomplete note was accepted")
+		t.Fatal("an empty note was accepted")
 	}
 	p := payload(t, res)
-	if p["status"] != "incomplete" {
-		t.Fatalf("status = %v, want incomplete", p["status"])
-	}
-	missing, _ := p["missing_sections"].([]any)
-	got := map[string]bool{}
-	for _, m := range missing {
-		got[fmt.Sprint(m)] = true
-	}
-	for _, want := range []string{"Next", "Blockers", "Verify", "Files"} {
-		if !got[want] {
-			t.Errorf("missing_sections = %v, want it to name %q", missing, want)
-		}
-	}
-	if got["Goal"] || got["Done"] {
-		t.Errorf("missing_sections names a heading the note has: %v", missing)
-	}
-	if p["template"] == nil {
-		t.Error("the refusal carries no template for the model to follow")
+	if p["status"] != "empty" {
+		t.Fatalf("status = %v, want empty", p["status"])
 	}
 	if _, err := os.Stat(handoffAbs(h)); err == nil {
-		t.Error("an incomplete note was written")
+		t.Error("an empty note was written")
 	}
 	if pub.count("approval") != 0 {
-		t.Error("an incomplete note created an approval request")
+		t.Error("an empty note created an approval request")
 	}
 }
 
@@ -252,14 +236,14 @@ func TestAnApprovedNoteIsWritten(t *testing.T) {
 	}
 }
 
-// A project with no .agents directory gets one, so the first handoff does not
+// A project with no .agent directory gets one, so the first handoff does not
 // need a separate tool call to make the place for it.
 func TestTheNoteDirectoryIsCreated(t *testing.T) {
 	h, _ := newHandoffHarness(t)
 	grantPerm(t, h, "conn1", store.PermWrite, store.DecisionAllow)
 
-	if _, err := os.Stat(filepath.Join(h.root, ".agents")); err == nil {
-		t.Fatal("the fixture already has .agents, so the case proves nothing")
+	if _, err := os.Stat(filepath.Join(h.root, ".agent")); err == nil {
+		t.Fatal("the fixture already has .agent, so the case proves nothing")
 	}
 	res := call(t, h.client, "write_handoff", map[string]any{
 		"project": "proj", "content": completeNote,
@@ -308,7 +292,7 @@ func TestReplacingANoteNeedsOverwrite(t *testing.T) {
 	h, _ := newHandoffHarness(t)
 	grantPerm(t, h, "conn1", store.PermWrite, store.DecisionAllow)
 
-	if err := os.MkdirAll(filepath.Join(h.root, ".agents"), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(h.root, ".agent"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	mustWrite(t, handoffAbs(h), "## Goal\nold\n")
@@ -340,7 +324,7 @@ func TestAStaleNoteIsRefused(t *testing.T) {
 	}
 
 	// Someone else writes the note in between.
-	if err := os.MkdirAll(filepath.Join(h.root, ".agents"), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(h.root, ".agent"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	mustWrite(t, handoffAbs(h), "## Goal\ntheirs\n")
@@ -373,7 +357,7 @@ func TestANoteThatAppearedIsAConflict(t *testing.T) {
 		t.Fatalf("an absent note must still report its state: %v", p["state"])
 	}
 
-	if err := os.MkdirAll(filepath.Join(h.root, ".agents"), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(h.root, ".agent"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	mustWrite(t, handoffAbs(h), "## Goal\nappeared\n")
@@ -757,7 +741,7 @@ func TestTheExecutionPathAlsoHonoursOverwrite(t *testing.T) {
 	}
 
 	// Another session writes the note before the model collects the result.
-	if err := os.MkdirAll(filepath.Join(h.root, ".agents"), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(h.root, ".agent"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	mustWrite(t, handoffAbs(h), "## Goal\ntheirs\n")
@@ -786,7 +770,7 @@ func TestARefusedWriteIsAudited(t *testing.T) {
 	h, _ := newHandoffHarness(t)
 	grantPerm(t, h, "conn1", store.PermWrite, store.DecisionAllow)
 
-	if err := os.MkdirAll(filepath.Join(h.root, ".agents"), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(h.root, ".agent"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	mustWrite(t, handoffAbs(h), "## Goal\ntheirs\n")
@@ -813,7 +797,7 @@ func TestARefusedWriteIsAudited(t *testing.T) {
 	}
 }
 
-// A refused card must not leave an empty .agents behind: workspace_status
+// A refused card must not leave an empty .agent behind: workspace_status
 // reports the directory's presence as agent rules, so the model would look for
 // a handoff note that is not there.
 func TestARefusedWriteLeavesNoEmptyDirectory(t *testing.T) {
@@ -834,10 +818,10 @@ func TestARefusedWriteLeavesNoEmptyDirectory(t *testing.T) {
 	}
 	call(t, h.client, "approval_status", map[string]any{"request_id": id})
 
-	if entries, err := os.ReadDir(filepath.Join(h.root, ".agents")); err == nil {
-		t.Errorf("a refused handoff left .agents behind with %d entries", len(entries))
+	if entries, err := os.ReadDir(filepath.Join(h.root, ".agent")); err == nil {
+		t.Errorf("a refused handoff left .agent behind with %d entries", len(entries))
 	} else if !os.IsNotExist(err) {
-		t.Fatalf("reading .agents: %v", err)
+		t.Fatalf("reading .agent: %v", err)
 	}
 }
 

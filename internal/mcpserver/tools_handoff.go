@@ -90,7 +90,7 @@ type handoffPayload struct {
 
 type writeHandoffInput struct {
 	Project string `json:"project" jsonschema:"the workspace name from workspace_status"`
-	Content string `json:"content" jsonschema:"the complete new note, with the headings ## Goal, ## Done, ## Next, ## Blockers, ## Verify, ## Files"`
+	Content string `json:"content" jsonschema:"the complete new handoff snapshot in Markdown"`
 	// Source names who wrote the note, so the next reader can judge how fresh
 	// it is. It is a short label, not a sentence.
 	Source        string     `json:"source,omitempty" jsonschema:"who is writing this note, such as gemini or antigravity; a short label"`
@@ -102,10 +102,8 @@ func (s *Server) registerHandoffTools() {
 	mcp.AddTool(s.mcp, &mcp.Tool{
 		Name:  "write_handoff",
 		Title: "Write handoff",
-		Description: "Replace a project's handoff note at .agents/handoff.md, which is what another session reads to pick the work up. " +
-			"Write it for a reader with none of this conversation's context: the goal, what is done, what comes next, what is blocked, how to verify and which files matter. " +
-			"Call this when a task stage is finished, when the user says they are switching assistants, or before you run out of context. " +
-			"The note needs the headings ## Goal, ## Done, ## Next, ## Blockers, ## Verify and ## Files; a note missing one is refused with the list rather than written. " +
+		Description: "Replace a project's handoff note at .agent/handoff.md with a fresh snapshot for the next session. " +
+			"Follow any handoff format defined in global_rules or project rules. " +
 			"The owner confirms it in the Cyrene Bridge panel before it is written; when the result says status \"pending\", tell the user and call approval_status with the request_id.",
 		Annotations: writeAnnotations("Write handoff"),
 	}, s.handleWriteHandoff)
@@ -317,16 +315,13 @@ func (s *Server) handleWriteHandoff(ctx context.Context, req *mcp.CallToolReques
 				"leave the detail to the files themselves.", maxHandoffLines),
 		}, true), nil, nil
 	}
-	if missing := missingHandoffSections(in.Content); len(missing) > 0 {
-		s.audit(ctx, connID, in.Project, tool, "missing_sections="+fmt.Sprint(len(missing)), "error")
+	if strings.TrimSpace(in.Content) == "" {
+		s.audit(ctx, connID, in.Project, tool, "empty", "error")
 		return jsonResult(map[string]any{
-			"status": "incomplete", "tool": tool,
-			"missing_sections": missing,
-			"message":          "the note is missing headings another session needs to pick the work up",
-			"next_step": "Add the missing headings and write the whole note again. The file must contain " +
-				"## Goal, ## Done, ## Next, ## Blockers, ## Verify and ## Files; use the template below as the shape. " +
-				"Write \"none\" under a heading that has nothing to say rather than leaving it out.",
-			"template": handoffTemplate,
+			"status":    "empty",
+			"tool":      tool,
+			"message":   "the handoff note cannot be empty",
+			"next_step": "Provide a concise Markdown snapshot summarizing current state and next steps.",
 		}, true), nil, nil
 	}
 
@@ -487,7 +482,7 @@ func resolveHandoffForCreate(g *workspace.Guard) (string, error) {
 		created = true
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return "", fmt.Errorf("the .agents directory could not be created: %w", err)
+		return "", fmt.Errorf("the .agent directory could not be created: %w", err)
 	}
 	abs, err := resolveForCreate(g, handoffPath)
 	if err != nil {
@@ -514,7 +509,7 @@ func applyHandoffWrite(plan *writePlan) error {
 		return errSaveConflict
 	}
 	if err := os.MkdirAll(filepath.Dir(plan.Abs), 0o755); err != nil {
-		return fmt.Errorf("the .agents directory could not be created: %w", err)
+		return fmt.Errorf("the .agent directory could not be created: %w", err)
 	}
 	return applyWrite(plan)
 }

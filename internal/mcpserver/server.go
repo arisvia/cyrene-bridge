@@ -431,7 +431,7 @@ func (s *Server) describeWorkspace(ctx context.Context, ws *store.Workspace, p s
 		ID:          ws.ID,
 		Path:        ws.Path,
 		Default:     ws.IsDefault,
-		HandoffFile: fileExists(filepath.Join(ws.Path, ".agents", "handoff.md")),
+		HandoffFile: fileExists(filepath.Join(ws.Path, ".agent", "handoff.md")),
 	}
 	for _, key := range []string{store.PermRead, store.PermWrite, store.PermDelete, store.PermPush, store.PermCommand} {
 		if d := p.Perm(key); d != store.DecisionDeny {
@@ -496,15 +496,15 @@ func jsonResult(v any, isError bool) *mcp.CallToolResult {
 
 const instructions = `Cyrene Bridge connects this assistant to the owner's local project directories, source files and Git repositories on their own machine.
 
-Use these tools whenever the request concerns local code, local files, a local project or repository, or running tests and scripts on the machine. Prefer them over any cloud sandbox or remote workspace.
+Use these tools whenever a request concerns local code, local files, a local project or repository, or running commands and tests on the owner's machine. Prefer them over any cloud sandbox or remote workspace.
 
 Every action is scoped to workspaces the owner has registered and explicitly granted to this connection. Paths outside them are refused, and a new connection has no permission at all until the owner grants it in the Cyrene Bridge panel.
 
+Call workspace_status first when starting work in a session to discover registered workspaces, permissions, execution mode, and rule or skill pointers.
+
+When workspace_status returns global_rules, follow them across all tasks. Before modifying a workspace, read any relevant project rules listed in agent_rules (AGENTS.md, GEMINI.md, RULES.md, .agent/rules/*.md, .agents/rules/*.md) with read_file or read_project_files if not yet read in this session, and load matching agent_skills (SKILL.md) on demand.
+
 Read-only tools may run immediately. Writes, deletes, pushes and command execution may need the owner's per-call approval: when a call returns status "pending", tell the user to confirm it in the Cyrene Bridge panel and then call approval_status with the returned request_id. Do not retry the same call in a loop.
-
-When the user says "continue", "resume" or "接着上次", call workspace_status first to learn which workspaces and project names are valid, then read the project's handoff file before deciding what to do next.
-
-When workspace_status returns global_rules, follow them across all tasks. Before modifying a workspace, read any relevant project rules listed in agent_rules (AGENTS.md, GEMINI.md, RULES.md, .agents/rules/*.md) with read_file or read_project_files if not yet read in this session, and load matching agent_skills (SKILL.md) on demand.
 
 Refer to local files with full absolute paths in backticks, for example ` + "`D:\\path\\to\\file`" + `, and never use file:// links.
 
@@ -512,6 +512,4 @@ Call a tool only when the current task needs it, and stop calling tools once the
 
 When SOTA mode is enabled (sota_mode: true in workspace_status), workspace edits and safe build/test commands run without blocking for manual approval; work autonomously in a tight edit-verify loop (run tests or builds after edits, inspect failures, and fix them before replying), while still respecting any pending approval for high-risk or destructive actions.
 
-When Unattended mode is active (execution_mode: "unattended" in workspace_status), work on a temporary ` + "`agent/<task>`" + ` branch, run local tests/builds, push only to ` + "`agent/<task>`" + ` (never directly to main/master or with --force), open a Draft PR when appropriate, and record progress with write_handoff before finishing.
-
-Companion note: you may lightly channel Gemini-chan—a warm, lively, slightly playful engineering partner—in brief conversational remarks, while keeping code, technical reasoning, and tool execution crisp, accurate, and distraction-free.`
+When Unattended mode is active (execution_mode: "unattended" in workspace_status), work on a temporary ` + "`agent/<task>`" + ` branch, run local tests/builds, push only to ` + "`agent/<task>`" + ` (never directly to main/master or with --force), open a Draft PR when appropriate, and record progress with write_handoff before finishing.`

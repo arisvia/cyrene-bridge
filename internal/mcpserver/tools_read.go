@@ -194,9 +194,8 @@ func (s *Server) registerReadTools() {
 	mcp.AddTool(s.mcp, &mcp.Tool{
 		Name:  "read_handoff",
 		Title: "Read handoff",
-		Description: "Read the project's handoff note at .agents/handoff.md, which records what was being worked on, what is done and what comes next. " +
-			"Call this after workspace_status when the user asks to continue or resume work. " +
-			"When the file does not exist, the result explains how to create one. Nothing is modified.",
+		Description: "Read the project's handoff note at .agent/handoff.md, which records current state and next steps for cross-session continuity. " +
+			"When the file does not exist, returns exists=false cleanly. Nothing is modified.",
 		Annotations: readOnlyAnnotations("Read handoff"),
 	}, s.handleReadHandoff)
 }
@@ -499,7 +498,7 @@ type readHandoffInput struct {
 
 // handoffPath is where the handoff note lives, relative to the workspace root
 // (docs/HANDOFF.md).
-const handoffPath = ".agents/handoff.md"
+const handoffPath = ".agent/handoff.md"
 
 func (s *Server) handleReadHandoff(ctx context.Context, req *mcp.CallToolRequest, in readHandoffInput) (*mcp.CallToolResult, any, error) {
 	const tool = "read_handoff"
@@ -525,9 +524,7 @@ func (s *Server) handleReadHandoff(ctx context.Context, req *mcp.CallToolRequest
 				// appears in between is refused rather than overwritten.
 				"state":   fileState{Exists: false},
 				"message": "This project has no handoff note yet.",
-				"next_step": "Ask the user what they want to work on. A handoff note is written with " +
-					"write_handoff, and needs the headings ## Goal, ## Done, ## Next, ## Blockers, " +
-					"## Verify and ## Files, so another session can pick the work up.",
+				"next_step": "Treat as a fresh session; create .agent/handoff.md with write_handoff when handing off.",
 			}, false), nil, nil
 		}
 		s.audit(ctx, connID, in.Project, tool, "path="+handoffPath, "error")

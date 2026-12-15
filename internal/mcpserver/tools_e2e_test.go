@@ -277,7 +277,7 @@ func TestReadToolsWorkWithAGrant(t *testing.T) {
 func TestReadHandoffReturnsTheNote(t *testing.T) {
 	h := newHarness(t)
 	h.grant(t, "conn1", store.DecisionAllow)
-	mustWrite(t, filepath.Join(h.root, ".agents", "handoff.md"), "## Goal\n\nship M2\n")
+	mustWrite(t, filepath.Join(h.root, ".agent", "handoff.md"), "## Goal\n\nship M2\n")
 
 	got := payload(t, call(t, h.client, "read_handoff", map[string]any{"project": "proj"}))
 	if got["exists"] != true {
