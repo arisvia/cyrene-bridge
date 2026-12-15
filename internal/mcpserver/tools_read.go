@@ -522,8 +522,8 @@ func (s *Server) handleReadHandoff(ctx context.Context, req *mcp.CallToolRequest
 				// The state of a note that does not exist is still a state:
 				// write_handoff takes it as expected_state, so a note that
 				// appears in between is refused rather than overwritten.
-				"state":   fileState{Exists: false},
-				"message": "This project has no handoff note yet.",
+				"state":     fileState{Exists: false},
+				"message":   "This project has no handoff note yet.",
 				"next_step": "Treat as a fresh session; create .agents/handoff.md with write_handoff when handing off.",
 			}, false), nil, nil
 		}

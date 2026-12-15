@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Cyrene Bridge",
-  "version": "0.2.0",
+  "version": "0.1.0",
   "description": "Cyrene Bridge 本地控制台与 Gemini 灵动岛：实时审批、工作区权限管理、命令监控与 Gemini-chan 桌宠。",
   "icons": {
     "16": "assets/icons/icon16.png",

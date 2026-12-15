@@ -1,3 +1,5 @@
+![Cyrene Bridge](docs/assets/banner.jpg)
+
 # Cyrene Bridge
 
 把 Gemini 网页端通过 Google 官方的自定义 MCP 应用接到本机，让它成为一个能读写工作区、跑 Git 和命令的本地 Agent。
@@ -39,9 +41,9 @@ go build -o cyrene-bridge.exe ./cmd/bridge
 启动时会自动读取 `<data-dir>/.env`（不存在则跳过），用于补充子命令的运行时工具链环境（与侧边栏的脱敏密钥环境变量隔离，不回显、不脱敏）：
 
 ```dotenv
-PATH_APPEND=C:\Users\Miku\AppData\Local\Android\Sdk\platform-tools;C:\Users\Miku\go\bin
-ANDROID_USER_HOME=C:\Users\Miku\.android
-GOPATH=C:\Users\Miku\go
+PATH_APPEND=C:\Users\<User>\AppData\Local\Android\Sdk\platform-tools;C:\Users\<User>\go\bin
+ANDROID_USER_HOME=C:\Users\<User>\.android
+GOPATH=C:\Users\<User>\go
 ```
 
 支持 `PATH_PREPEND` / `PATH_APPEND`（或含 `${PATH}` 的 `PATH`）安全合并到系统 `PATH`，修改后重启后端生效；同名变量以侧边栏配置优先。
