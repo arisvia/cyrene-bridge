@@ -163,3 +163,50 @@ func TestHardenedGitArgsKeepGitUsable(t *testing.T) {
 		t.Errorf("hardened args broke git: %s", out)
 	}
 }
+
+func TestHardenedGitArgsNetworkPolicy(t *testing.T) {
+	has := func(args []string, want string) bool {
+		for _, a := range args {
+			if a == want {
+				return true
+			}
+		}
+		return false
+	}
+
+	local := hardenedGitArgs("status")
+	if !has(local, "protocol.allow=never") {
+		t.Fatalf("local args missing protocol.allow=never")
+	}
+	if !has(local, "core.sshCommand=") {
+		t.Fatalf("local args must pin core.sshCommand empty")
+	}
+	if has(local, "protocol.ssh.allow=always") || has(local, "protocol.https.allow=always") {
+		t.Fatalf("local args unexpectedly allow network protocols")
+	}
+
+	net := hardenedGitArgsFor(true, "push", "origin", "main")
+	if !has(net, "protocol.allow=never") {
+		t.Fatalf("network args must still default protocol.allow=never")
+	}
+	if !has(net, "core.sshCommand=ssh") {
+		t.Fatalf("network args must pin core.sshCommand=ssh")
+	}
+	if !has(net, "protocol.https.allow=always") || !has(net, "protocol.ssh.allow=always") {
+		t.Fatalf("network args missing https/ssh allow overrides")
+	}
+
+	for _, sub := range []string{"push", "fetch", "pull", "ls-remote", "clone"} {
+		if !isNetworkGitSubcommand([]string{sub}) {
+			t.Errorf("isNetworkGitSubcommand(%q) = false, want true", sub)
+		}
+	}
+	for _, sub := range []string{"status", "commit", "tag", "diff"} {
+		if isNetworkGitSubcommand([]string{sub}) {
+			t.Errorf("isNetworkGitSubcommand(%q) = true, want false", sub)
+		}
+	}
+	if isNetworkGitSubcommand(nil) {
+		t.Errorf("isNetworkGitSubcommand(nil) = true, want false")
+	}
+}

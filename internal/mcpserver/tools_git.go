@@ -646,7 +646,7 @@ func runGitFull(ctx context.Context, dir string, args ...string) (struct {
 
 	stdout := &cappedWriter{limit: maxGitOutput}
 	stderr := &cappedWriter{limit: maxGitOutput}
-	cmd := exec.CommandContext(ctx, "git", hardenedGitArgs(args...)...)
+	cmd := exec.CommandContext(ctx, "git", hardenedGitArgsFor(isNetworkGitSubcommand(args), args...)...)
 	cmd.Dir = dir
 	cmd.Env = minimalGitEnv()
 	cmd.Stdout = stdout

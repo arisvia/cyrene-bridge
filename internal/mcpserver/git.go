@@ -54,10 +54,35 @@ const gitTimeout = 5 * time.Second
 // call is the list above, which wins over any included file because -c
 // outranks configuration files.
 func hardenedGitArgs(args ...string) []string {
-	return append([]string{
+	return hardenedGitArgsFor(false, args...)
+}
+
+// isNetworkGitSubcommand reports whether a git_exec argv is an explicit remote
+// transport operation. All of these require the `push` permission.
+func isNetworkGitSubcommand(args []string) bool {
+	if len(args) == 0 {
+		return false
+	}
+	switch args[0] {
+	case "push", "fetch", "pull", "ls-remote", "clone":
+		return true
+	default:
+		return false
+	}
+}
+
+// hardenedGitArgsFor builds the hardened git argument list. When allowNetwork
+// is true (only for owner-approved remote subcommands), https and ssh are
+// permitted while protocol.allow=never keeps ext::, file://, http://, etc. off.
+func hardenedGitArgsFor(allowNetwork bool, args ...string) []string {
+	sshCmd := ""
+	if allowNetwork {
+		sshCmd = "ssh"
+	}
+	prefix := []string{
 		"-c", "core.fsmonitor=false",
 		"-c", "core.hooksPath=" + os.DevNull,
-		"-c", "core.sshCommand=",
+		"-c", "core.sshCommand=" + sshCmd,
 		"-c", "core.pager=cat",
 		"-c", "core.editor=",
 		"-c", "core.askPass=",
@@ -97,7 +122,14 @@ func hardenedGitArgs(args ...string) []string {
 		"-c", "alias.stash=",
 		"-c", "alias.restore=",
 		"-c", "alias.switch=",
-	}, args...)
+	}
+	if allowNetwork {
+		prefix = append(prefix,
+			"-c", "protocol.https.allow=always",
+			"-c", "protocol.ssh.allow=always",
+		)
+	}
+	return append(prefix, args...)
 }
 
 // minimalGitEnv is the complete environment handed to git. The bridge's own
@@ -117,7 +149,7 @@ func minimalGitEnv() []string {
 		"SSH_ASKPASS=",
 		"LC_ALL=C",
 	}
-	for _, k := range []string{"SYSTEMROOT", "SystemRoot", "TEMP", "TMP", "TMPDIR", "HOME", "USERPROFILE"} {
+	for _, k := range []string{"SYSTEMROOT", "SystemRoot", "TEMP", "TMP", "TMPDIR", "HOME", "USERPROFILE", "SSH_AUTH_SOCK"} {
 		if v := os.Getenv(k); v != "" {
 			env = append(env, k+"="+v)
 		}
