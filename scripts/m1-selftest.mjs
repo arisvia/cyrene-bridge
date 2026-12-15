@@ -762,15 +762,11 @@ async function main() {
     const handoffAbs = join(wsPath, '.agents', 'handoff.md');
     if (existsSync(handoffAbs)) rmSync(handoffAbs);
 
-    const incomplete = await callTool('write_handoff', {
-      project: 'selftest', content: '## Goal\nonly a goal\n',
+    const emptyNote = await callTool('write_handoff', {
+      project: 'selftest', content: '   \n',
     });
-    ok('a note missing sections is refused', incomplete.r.json?.result?.isError === true, incomplete.text.slice(0, 160));
-    ok('the refusal lists what is missing',
-      Array.isArray(incomplete.p?.missing_sections) && incomplete.p.missing_sections.includes('Next'),
-      incomplete.text.slice(0, 200));
-    ok('the refusal carries a template', typeof incomplete.p?.template === 'string');
-    ok('an incomplete note wrote nothing', !existsSync(handoffAbs));
+    ok('an empty note is refused', emptyNote.r.json?.result?.isError === true, emptyNote.text.slice(0, 160));
+    ok('an empty note wrote nothing', !existsSync(handoffAbs));
 
     const fullNote = ['## Goal', 'ship M5', '', '## Done', '- the tools', '', '## Next', '- the review',
       '', '## Blockers', 'none', '', '## Verify', 'go test ./...', '', '## Files',

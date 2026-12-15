@@ -22,11 +22,11 @@ func TestLoadRuntimeEnvParsesVarsAndPath(t *testing.T) {
 	dir := t.TempDir()
 	envFile := filepath.Join(dir, ".env")
 	content := "\uFEFF# Runtime toolchain env\n" +
-		"PATH_PREPEND=C:\\Tools\\bin\n" +
-		"PATH_APPEND=\"C:\\Android\\platform-tools\"" + sep + "C:\\Users\\Miku\\go\\bin\n" +
-		"PATH=C:\\Before" + sep + "${PATH}" + sep + "C:\\After\n" +
-		"ANDROID_HOME=C:\\Android\\Sdk # inline comment\n" +
-		"ANDROID_USER_HOME=\"C:\\Users\\Miku\\.android\"\n" +
+		"PATH_PREPEND=/opt/tools/bin\n" +
+		"PATH_APPEND=\"/opt/android/platform-tools\"" + sep + "/opt/go/bin\n" +
+		"PATH=/opt/before" + sep + "${PATH}" + sep + "/opt/after\n" +
+		"ANDROID_HOME=/opt/android/sdk # inline comment\n" +
+		"ANDROID_USER_HOME=\"/opt/home/.android\"\n" +
 		"export HTTP_PROXY='http://127.0.0.1:7890'\n"
 	if err := os.WriteFile(envFile, []byte(content), 0o600); err != nil {
 		t.Fatalf("WriteFile: %v", err)
@@ -39,10 +39,10 @@ func TestLoadRuntimeEnvParsesVarsAndPath(t *testing.T) {
 	if rt.SourceFile != envFile {
 		t.Fatalf("SourceFile = %q, want %q", rt.SourceFile, envFile)
 	}
-	if got := rt.Vars["ANDROID_HOME"]; got != `C:\Android\Sdk` {
+	if got := rt.Vars["ANDROID_HOME"]; got != "/opt/android/sdk" {
 		t.Fatalf("ANDROID_HOME = %q", got)
 	}
-	if got := rt.Vars["ANDROID_USER_HOME"]; got != `C:\Users\Miku\.android` {
+	if got := rt.Vars["ANDROID_USER_HOME"]; got != "/opt/home/.android" {
 		t.Fatalf("ANDROID_USER_HOME = %q", got)
 	}
 	if got := rt.Vars["HTTP_PROXY"]; got != "http://127.0.0.1:7890" {
@@ -52,15 +52,15 @@ func TestLoadRuntimeEnvParsesVarsAndPath(t *testing.T) {
 		t.Fatalf("PATH should not be stored in Vars")
 	}
 
-	merged := MergePath(`C:\Windows\System32`, rt.PathPrepend, rt.PathAppend)
+	merged := MergePath("/usr/bin", rt.PathPrepend, rt.PathAppend)
 	parts := strings.Split(merged, sep)
 	wantOrder := []string{
-		`C:\Tools\bin`,
-		`C:\Before`,
-		`C:\Windows\System32`,
-		`C:\Android\platform-tools`,
-		`C:\Users\Miku\go\bin`,
-		`C:\After`,
+		"/opt/tools/bin",
+		"/opt/before",
+		"/usr/bin",
+		"/opt/android/platform-tools",
+		"/opt/go/bin",
+		"/opt/after",
 	}
 	if len(parts) != len(wantOrder) {
 		t.Fatalf("merged parts = %v, want %v", parts, wantOrder)
@@ -75,15 +75,15 @@ func TestLoadRuntimeEnvParsesVarsAndPath(t *testing.T) {
 func TestLoadRuntimeEnvDirectPathAppendsSafely(t *testing.T) {
 	dir := t.TempDir()
 	envFile := filepath.Join(dir, ".env")
-	if err := os.WriteFile(envFile, []byte("PATH=C:\\Custom\\bin\n"), 0o600); err != nil {
+	if err := os.WriteFile(envFile, []byte("PATH=/opt/custom/bin\n"), 0o600); err != nil {
 		t.Fatalf("WriteFile: %v", err)
 	}
 	rt, err := LoadRuntimeEnv(envFile)
 	if err != nil {
 		t.Fatalf("LoadRuntimeEnv: %v", err)
 	}
-	merged := MergePath(`C:\Windows\System32`, rt.PathPrepend, rt.PathAppend)
-	if !strings.Contains(merged, `C:\Windows\System32`) || !strings.Contains(merged, `C:\Custom\bin`) {
+	merged := MergePath("/usr/bin", rt.PathPrepend, rt.PathAppend)
+	if !strings.Contains(merged, "/usr/bin") || !strings.Contains(merged, "/opt/custom/bin") {
 		t.Fatalf("expected both system and custom path, got %q", merged)
 	}
 }
