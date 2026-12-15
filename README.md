@@ -12,10 +12,27 @@
 
 ```powershell
 go build -o cyrene-bridge.exe ./cmd/bridge
-.\cyrene-bridge.exe -origin https://bridge.example.com
+.\cyrene-bridge.exe -origin https://bridge.example.com -data-dir C:\Code\cyrene-bridge\data
 ```
 
-首次启动会在状态目录自动生成 `panel.password`（日志中会打印路径），默认监听 `http://127.0.0.1:20130`。
+首次启动会在数据目录自动生成 `panel.password`（日志中会打印路径），默认监听 `http://127.0.0.1:20130`。若通过 Windows 计划任务以 `SYSTEM` 账户后台运行，请显式传入 `-data-dir`（并可加 `-no-notify` 关闭桌面弹窗）。
+
+## 配置项
+
+| 参数 | 环境变量 | 默认值 | 说明 |
+|---|---|---|---|
+| `-host` | `CYRENE_BRIDGE_HOST` | `127.0.0.1` | 监听地址（仅允许回环） |
+| `-port` | `CYRENE_BRIDGE_PORT` | `20130` | 监听端口 |
+| `-origin` | `CYRENE_BRIDGE_ORIGIN` | 空 | 公网 HTTPS Origin（驱动 OAuth 与 Host 白名单） |
+| `-data-dir` | `CYRENE_BRIDGE_DATA_DIR` | `~/.cyrene-bridge` | 数据目录（SQLite、密钥、回收站、运行日志） |
+| `-password` | `CYRENE_BRIDGE_PASSWORD` | 空 | 面板密码（空则首启生成 `panel.password`） |
+| `-dcr-token` | `CYRENE_BRIDGE_DCR_TOKEN` | 空 | `/oauth/register` 初始访问令牌（可选） |
+| `-approval-wait` | `CYRENE_BRIDGE_APPROVAL_WAIT` | `15` | 同轮等待审批秒数（0–45） |
+| `-pairing-window` | `CYRENE_BRIDGE_PAIRING_WINDOW` | `600` | 配对窗口有效秒数（30–3600） |
+| `-dashboard` | `CYRENE_BRIDGE_DASHBOARD` | 空 | 本地面板目录（前端调试用） |
+| `-no-notify` | `CYRENE_BRIDGE_NO_NOTIFY` | `false` | 关闭待审批桌面通知 |
+| `-v`, `-version` | - | `false` | 打印版本并退出 |
+| `-h`, `-help` | - | `false` | 显示帮助信息 |
 
 ### 2. 加载浏览器扩展
 

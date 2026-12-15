@@ -45,32 +45,16 @@ func Parse(args []string) (*Config, error) {
 	fs := flag.NewFlagSet("cyrene-bridge", flag.ContinueOnError)
 	var c Config
 	var approvalWait, pairingWindow int
-
-	fs.StringVar(&c.Host, "host", envStr("CYRENE_BRIDGE_HOST", "127.0.0.1"),
-		"bind address; keep it on loopback and let cloudflared dial in")
-	fs.IntVar(&c.Port, "port", envInt("CYRENE_BRIDGE_PORT", 20130),
-		"listen port (8080 and 3000 belong to the existing tunnel)")
-	fs.StringVar(&c.Origin, "origin", envStr("CYRENE_BRIDGE_ORIGIN", ""),
-		"public HTTPS origin, e.g. https://bridge.zzkaho.cloud; drives OAuth issuer, resource and the Host allowlist")
-	fs.StringVar(&c.DataDir, "data-dir", envStr("CYRENE_BRIDGE_DATA_DIR", defaultDataDir()),
-		"state directory (SQLite, trash, run logs, secret key)")
-	fs.StringVar(&c.Password, "password", envStr("CYRENE_BRIDGE_PASSWORD", ""),
-		"panel password; if empty, a random password is generated in <data-dir>/panel.password")
-	fs.IntVar(&approvalWait, "approval-wait", envInt("CYRENE_BRIDGE_APPROVAL_WAIT", 15),
-		"seconds to wait for an approval inside the same turn (0-45)")
-	fs.StringVar(&c.DCRToken, "dcr-token", envStr("CYRENE_BRIDGE_DCR_TOKEN", ""),
-		"optional RFC 7591 initial access token required by /oauth/register")
-	fs.IntVar(&pairingWindow, "pairing-window", envInt("CYRENE_BRIDGE_PAIRING_WINDOW", 600),
-		"seconds the pairing window stays open once opened from the panel")
-	fs.StringVar(&c.Dashboard, "dashboard", envStr("CYRENE_BRIDGE_DASHBOARD", ""),
-		"serve the panel from this directory instead of the embedded copy (development)")
-	fs.BoolVar(&c.NoNotify, "no-notify", envBool("CYRENE_BRIDGE_NO_NOTIFY", false),
-		"do not show a desktop notification when an approval is waiting")
-	fs.BoolVar(&c.ShowVersion, "v", false, "print version and exit")
-	fs.BoolVar(&c.ShowVersion, "version", false, "print version and exit")
+	registerFlags(fs, &c, &approvalWait, &pairingWindow)
 
 	if err := fs.Parse(args); err != nil {
 		return nil, err
+	}
+	if c.ShowVersion {
+		return &c, nil
+	}
+	if strings.TrimSpace(c.DataDir) == "" {
+		c.DataDir = defaultDataDir()
 	}
 	c.ApprovalWait = time.Duration(approvalWait) * time.Second
 	c.PairingWindow = time.Duration(pairingWindow) * time.Second
@@ -78,6 +62,43 @@ func Parse(args []string) (*Config, error) {
 		return nil, err
 	}
 	return &c, nil
+}
+
+func registerFlags(fs *flag.FlagSet, c *Config, approvalWait, pairingWindow *int) {
+	fs.Usage = func() {
+		out := fs.Output()
+		fmt.Fprintf(out, "Cyrene Bridge - Local MCP bridge for Gemini web with OAuth 2.1 and approval panel\n\n")
+		fmt.Fprintf(out, "Usage:\n  %s [flags]\n\n", filepath.Base(os.Args[0]))
+		fmt.Fprintf(out, "Server Flags:\n")
+		fmt.Fprintf(out, "  -host string\n    \tLoopback address to bind (default %q, env: CYRENE_BRIDGE_HOST)\n", envStr("CYRENE_BRIDGE_HOST", "127.0.0.1"))
+		fmt.Fprintf(out, "  -port int\n    \tPort to bind (default %d, env: CYRENE_BRIDGE_PORT)\n", envInt("CYRENE_BRIDGE_PORT", 20130))
+		fmt.Fprintf(out, "  -origin string\n    \tPublic HTTPS origin for OAuth issuer and Host allowlist (env: CYRENE_BRIDGE_ORIGIN)\n")
+		fmt.Fprintf(out, "  -data-dir string\n    \tData directory for SQLite, trash, run logs and secrets (default ~/.cyrene-bridge, env: CYRENE_BRIDGE_DATA_DIR)\n\n")
+		fmt.Fprintf(out, "Security & Auth Flags:\n")
+		fmt.Fprintf(out, "  -password string\n    \tPanel password override; empty generates <data-dir>/panel.password (env: CYRENE_BRIDGE_PASSWORD)\n")
+		fmt.Fprintf(out, "  -dcr-token string\n    \tOptional RFC 7591 initial access token for /oauth/register (env: CYRENE_BRIDGE_DCR_TOKEN)\n")
+		fmt.Fprintf(out, "  -approval-wait int\n    \tSeconds to wait for approval in the same turn, 0-45 (default %d, env: CYRENE_BRIDGE_APPROVAL_WAIT)\n", envInt("CYRENE_BRIDGE_APPROVAL_WAIT", 15))
+		fmt.Fprintf(out, "  -pairing-window int\n    \tSeconds the pairing window stays open, 30-3600 (default %d, env: CYRENE_BRIDGE_PAIRING_WINDOW)\n\n", envInt("CYRENE_BRIDGE_PAIRING_WINDOW", 600))
+		fmt.Fprintf(out, "Runtime Flags:\n")
+		fmt.Fprintf(out, "  -dashboard string\n    \tLocal panel directory for dev mode (empty=use embedded, env: CYRENE_BRIDGE_DASHBOARD)\n")
+		fmt.Fprintf(out, "  -no-notify\n    \tDisable desktop notifications for pending approvals (env: CYRENE_BRIDGE_NO_NOTIFY)\n\n")
+		fmt.Fprintf(out, "General Flags:\n")
+		fmt.Fprintf(out, "  -v, -version\n    \tPrint version and exit\n")
+		fmt.Fprintf(out, "  -h, -help\n    \tShow this help message\n")
+	}
+
+	fs.StringVar(&c.Host, "host", envStr("CYRENE_BRIDGE_HOST", "127.0.0.1"), "Loopback address to bind (env: CYRENE_BRIDGE_HOST)")
+	fs.IntVar(&c.Port, "port", envInt("CYRENE_BRIDGE_PORT", 20130), "Port to bind (env: CYRENE_BRIDGE_PORT)")
+	fs.StringVar(&c.Origin, "origin", envStr("CYRENE_BRIDGE_ORIGIN", ""), "Public HTTPS origin for OAuth issuer and Host allowlist (env: CYRENE_BRIDGE_ORIGIN)")
+	fs.StringVar(&c.DataDir, "data-dir", envStr("CYRENE_BRIDGE_DATA_DIR", ""), "Data directory for SQLite, trash, run logs and secrets (default ~/.cyrene-bridge, env: CYRENE_BRIDGE_DATA_DIR)")
+	fs.StringVar(&c.Password, "password", envStr("CYRENE_BRIDGE_PASSWORD", ""), "Panel password override (env: CYRENE_BRIDGE_PASSWORD)")
+	fs.IntVar(approvalWait, "approval-wait", envInt("CYRENE_BRIDGE_APPROVAL_WAIT", 15), "Seconds to wait for approval in the same turn, 0-45 (env: CYRENE_BRIDGE_APPROVAL_WAIT)")
+	fs.StringVar(&c.DCRToken, "dcr-token", envStr("CYRENE_BRIDGE_DCR_TOKEN", ""), "Optional RFC 7591 initial access token for /oauth/register (env: CYRENE_BRIDGE_DCR_TOKEN)")
+	fs.IntVar(pairingWindow, "pairing-window", envInt("CYRENE_BRIDGE_PAIRING_WINDOW", 600), "Seconds the pairing window stays open, 30-3600 (env: CYRENE_BRIDGE_PAIRING_WINDOW)")
+	fs.StringVar(&c.Dashboard, "dashboard", envStr("CYRENE_BRIDGE_DASHBOARD", ""), "Local panel directory for dev mode (env: CYRENE_BRIDGE_DASHBOARD)")
+	fs.BoolVar(&c.NoNotify, "no-notify", envBool("CYRENE_BRIDGE_NO_NOTIFY", false), "Disable desktop notifications for pending approvals (env: CYRENE_BRIDGE_NO_NOTIFY)")
+	fs.BoolVar(&c.ShowVersion, "v", false, "Print version and exit")
+	fs.BoolVar(&c.ShowVersion, "version", false, "Print version and exit")
 }
 
 // Validate checks the raw values and fills in the derived fields.
@@ -105,6 +126,7 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("-host %q is not a loopback address; bind to 127.0.0.1 and let cloudflared dial in", c.Host)
 		}
 	}
+	c.DataDir = expandHomeDir(strings.TrimSpace(c.DataDir))
 	abs, err := filepath.Abs(c.DataDir)
 	if err != nil {
 		return fmt.Errorf("resolve -data-dir: %w", err)
@@ -160,6 +182,18 @@ func defaultDataDir() string {
 		return ".cyrene-bridge"
 	}
 	return filepath.Join(home, ".cyrene-bridge")
+}
+
+func expandHomeDir(p string) string {
+	if p == "~" || strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`) {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			if p == "~" {
+				return home
+			}
+			return filepath.Join(home, p[2:])
+		}
+	}
+	return p
 }
 
 func envStr(key, def string) string {

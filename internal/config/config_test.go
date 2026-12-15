@@ -1,6 +1,11 @@
 package config
 
-import "testing"
+import (
+	"errors"
+	"flag"
+	"path/filepath"
+	"testing"
+)
 
 func TestHostAllowed(t *testing.T) {
 	c := &Config{Port: 20130, OriginHost: "bridge.zzkaho.cloud"}
@@ -106,5 +111,57 @@ func TestValidateAcceptsLoopbackHosts(t *testing.T) {
 		if err := c.Validate(); err != nil {
 			t.Errorf("-host %q was rejected: %v", host, err)
 		}
+	}
+}
+
+func TestParseDataDirAndFlags(t *testing.T) {
+	dir := t.TempDir()
+	c, err := Parse([]string{
+		"-host", "127.0.0.1",
+		"--port", "20135",
+		"-data-dir", dir,
+		"--origin", "https://bridge.example.com/",
+		"-no-notify",
+	})
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	wantDir, _ := filepath.Abs(dir)
+	if c.DataDir != wantDir {
+		t.Errorf("DataDir = %q, want %q", c.DataDir, wantDir)
+	}
+	if c.Port != 20135 || !c.NoNotify || c.Origin != "https://bridge.example.com" {
+		t.Errorf("unexpected parsed config: %+v", c)
+	}
+}
+
+func TestParseDataDirFromEnv(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("CYRENE_BRIDGE_DATA_DIR", dir)
+	c, err := Parse(nil)
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	wantDir, _ := filepath.Abs(dir)
+	if c.DataDir != wantDir {
+		t.Errorf("DataDir = %q, want %q", c.DataDir, wantDir)
+	}
+}
+
+func TestParseVersionAndHelp(t *testing.T) {
+	// -v should succeed even if an invalid env var is present.
+	t.Setenv("CYRENE_BRIDGE_ORIGIN", "http://insecure.example.com")
+	c, err := Parse([]string{"-v"})
+	if err != nil {
+		t.Fatalf("Parse(-v): %v", err)
+	}
+	if !c.ShowVersion {
+		t.Fatal("expected ShowVersion to be true")
+	}
+
+	t.Setenv("CYRENE_BRIDGE_ORIGIN", "")
+	_, err = Parse([]string{"-h"})
+	if !errors.Is(err, flag.ErrHelp) {
+		t.Fatalf("Parse(-h) err = %v, want flag.ErrHelp", err)
 	}
 }
