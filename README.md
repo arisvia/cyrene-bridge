@@ -34,6 +34,18 @@ go build -o cyrene-bridge.exe ./cmd/bridge
 | `-v`, `-version` | - | `false` | 打印版本并退出 |
 | `-h`, `-help` | - | `false` | 显示帮助信息 |
 
+### 运行时 `.env`（可选）
+
+启动时会自动读取 `<data-dir>/.env`（不存在则跳过），用于补充子命令的运行时工具链环境（与侧边栏的脱敏密钥环境变量隔离，不回显、不脱敏）：
+
+```dotenv
+PATH_APPEND=C:\Users\Miku\AppData\Local\Android\Sdk\platform-tools;C:\Users\Miku\go\bin
+ANDROID_USER_HOME=C:\Users\Miku\.android
+GOPATH=C:\Users\Miku\go
+```
+
+支持 `PATH_PREPEND` / `PATH_APPEND`（或含 `${PATH}` 的 `PATH`）安全合并到系统 `PATH`，修改后重启后端生效；同名变量以侧边栏配置优先。
+
 ### 2. 加载浏览器扩展
 
 1. 打开 Chrome 或 Edge 的扩展管理页（`chrome://extensions` / `edge://extensions`）。

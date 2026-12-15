@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
 
@@ -70,8 +71,24 @@ func run() error {
 	}
 	defer st.Close()
 
+	rtEnv, err := config.LoadRuntimeEnv(filepath.Join(cfg.DataDir, ".env"))
+	if err != nil {
+		return fmt.Errorf("load runtime .env: %w", err)
+	}
+	if rtEnv.SourceFile != "" {
+		rtEnv.ApplyProcessPath()
+		logger.Info("loaded runtime .env",
+			"path", rtEnv.SourceFile,
+			"vars", len(rtEnv.Vars),
+			"path_prepend", len(rtEnv.PathPrepend),
+			"path_append", len(rtEnv.PathAppend))
+	}
+
 	engine := policy.New(st)
 	mcpSrv := mcpserver.New(cfg, st, engine, version)
+	if len(rtEnv.Vars) > 0 {
+		mcpSrv.SetRuntimeEnv(rtEnv.Vars)
+	}
 	oauthSrv := oauth.New(cfg, st)
 	panelAuth, err := panel.NewAuth(cfg.DataDir, cfg.Password)
 	if err != nil {

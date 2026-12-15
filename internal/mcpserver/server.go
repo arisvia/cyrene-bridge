@@ -60,6 +60,9 @@ type Server struct {
 	// receiving middleware rather than inside the handlers, so a tool added
 	// later is covered without anyone remembering to cover it.
 	loops *loopGuard
+	// runtimeEnv holds non-secret startup environment variables loaded from
+	// <data-dir>/.env (separate from the panel's redacted secret env store).
+	runtimeEnv map[string]string
 	// Execution mode state (standard / sota / unattended with TTL & circuit breaker).
 	modeMu               sync.Mutex
 	execMode             string
@@ -97,6 +100,21 @@ func (s *Server) SetPublisher(p Publisher) { s.events = p }
 
 // SetNotifier attaches the desktop notification path.
 func (s *Server) SetNotifier(n Notifier) { s.notifier = n }
+
+// SetRuntimeEnv configures startup-only runtime environment variables loaded
+// from <data-dir>/.env. These are injected into child commands below the
+// panel's secret env store and are never redacted or exposed in the panel UI.
+func (s *Server) SetRuntimeEnv(vars map[string]string) {
+	if len(vars) == 0 {
+		s.runtimeEnv = nil
+		return
+	}
+	cp := make(map[string]string, len(vars))
+	for k, v := range vars {
+		cp[k] = v
+	}
+	s.runtimeEnv = cp
+}
 
 func (s *Server) now() time.Time {
 	if s.nowFn != nil {

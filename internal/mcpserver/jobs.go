@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -651,20 +652,44 @@ func minimalCommandEnv() []string {
 }
 
 // commandEnv builds the subprocess environment for a workspace by combining
-// minimalCommandEnv with any owner-configured environment variables.
+// minimalCommandEnv, startup <data-dir>/.env runtime variables, and
+// owner-configured panel secrets (panel secrets win on key collision).
 func (s *Server) commandEnv(ctx context.Context, workspaceID string) []string {
 	env := minimalCommandEnv()
-	if s.store == nil {
-		return env
+	if len(s.runtimeEnv) > 0 {
+		for k, v := range s.runtimeEnv {
+			// PATH is merged at startup via ApplyProcessPath and filtered by safePath().
+			if strings.EqualFold(k, "PATH") {
+				continue
+			}
+			env = setEnvVar(env, k, v)
+		}
 	}
-	vars, err := s.store.ResolveEnvVars(ctx, workspaceID)
-	if err != nil || len(vars) == 0 {
-		return env
-	}
-	for _, ev := range vars {
-		env = append(env, ev.Key+"="+ev.Value)
+	if s.store != nil {
+		if vars, err := s.store.ResolveEnvVars(ctx, workspaceID); err == nil && len(vars) > 0 {
+			for _, ev := range vars {
+				env = setEnvVar(env, ev.Key, ev.Value)
+			}
+		}
 	}
 	return env
+}
+
+// setEnvVar updates an existing key in env (case-insensitively on Windows) or
+// appends KEY=VALUE when absent, preventing duplicate entries.
+func setEnvVar(env []string, key, val string) []string {
+	for i, kv := range env {
+		eq := strings.IndexByte(kv, '=')
+		if eq <= 0 {
+			continue
+		}
+		existing := kv[:eq]
+		if (runtime.GOOS == "windows" && strings.EqualFold(existing, key)) || existing == key {
+			env[i] = key + "=" + val
+			return env
+		}
+	}
+	return append(env, key+"="+val)
 }
 
 // redactOutput scrubs any owner-configured secret values from command output.
