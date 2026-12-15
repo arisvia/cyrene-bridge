@@ -46,6 +46,11 @@ GOPATH=C:\Users\Miku\go
 
 支持 `PATH_PREPEND` / `PATH_APPEND`（或含 `${PATH}` 的 `PATH`）安全合并到系统 `PATH`，修改后重启后端生效；同名变量以侧边栏配置优先。
 
+### 全局规则与工作区规则/技能（可选）
+
+- **全局规则**：在 `<data-dir>/RULES.md` 编写跨项目通用规则（上限 32 KiB），`workspace_status` 会实时读取并通过 `global_rules` 返回，修改即时生效，无需重启。
+- **工作区规则与技能**：`workspace_status` 会自动扫描每个工作区根目录的 `AGENTS.md` / `GEMINI.md` / `RULES.md`、`.agents/rules/*.md`（返回在 `agent_rules`）以及 `.agents/skills/<name>/SKILL.md`（解析 YAML frontmatter 的 `name` 与 `description`，返回在 `agent_skills`），供模型按需读取。
+
 ### 2. 加载浏览器扩展
 
 1. 打开 Chrome 或 Edge 的扩展管理页（`chrome://extensions` / `edge://extensions`）。

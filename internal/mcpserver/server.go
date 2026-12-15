@@ -323,21 +323,23 @@ func (s *Server) registerTools() {
 type emptyInput struct{}
 
 type workspaceReport struct {
-	ID            string   `json:"id"`
-	Path          string   `json:"path"`
-	Default       bool     `json:"default"`
-	Permissions   []string `json:"permissions"`
-	Branch        string   `json:"branch,omitempty"`
-	DirtyFiles    int      `json:"dirty_files"`
-	LastCommit    string   `json:"last_commit,omitempty"`
-	HandoffFile   bool     `json:"handoff_file"`
-	AgentRules    []string `json:"agent_rules,omitempty"`
-	AvailableTask []string `json:"available_tasks,omitempty"`
+	ID            string         `json:"id"`
+	Path          string         `json:"path"`
+	Default       bool           `json:"default"`
+	Permissions   []string       `json:"permissions"`
+	Branch        string         `json:"branch,omitempty"`
+	DirtyFiles    int            `json:"dirty_files"`
+	LastCommit    string         `json:"last_commit,omitempty"`
+	HandoffFile   bool           `json:"handoff_file"`
+	AgentRules    []string       `json:"agent_rules,omitempty"`
+	AgentSkills   []skillSummary `json:"agent_skills,omitempty"`
+	AvailableTask []string       `json:"available_tasks,omitempty"`
 }
 
 type statusReport struct {
 	WorkspaceCount  int               `json:"workspace_count"`
 	Workspaces      []workspaceReport `json:"workspaces"`
+	GlobalRules     string            `json:"global_rules,omitempty"`
 	SOTAMode        bool              `json:"sota_mode"`
 	ExecutionMode   string            `json:"execution_mode"`
 	UnattendedUntil string            `json:"unattended_until,omitempty"`
@@ -404,6 +406,9 @@ func (s *Server) handleWorkspaceStatus(ctx context.Context, req *mcp.CallToolReq
 		ExecutionMode:  execMode,
 		CheckedAt:      time.Now().UTC().Format(time.RFC3339),
 	}
+	if s.cfg != nil {
+		report.GlobalRules = loadGlobalRules(s.cfg.DataDir)
+	}
 	if untilUnix > 0 {
 		report.UnattendedUntil = time.Unix(untilUnix, 0).UTC().Format(time.RFC3339)
 	}
@@ -433,14 +438,8 @@ func (s *Server) describeWorkspace(ctx context.Context, ws *store.Workspace, p s
 			r.Permissions = append(r.Permissions, key+":"+d)
 		}
 	}
-	for _, f := range []string{"AGENTS.md", "GEMINI.md"} {
-		if fileExists(filepath.Join(ws.Path, f)) {
-			r.AgentRules = append(r.AgentRules, f)
-		}
-	}
-	if fileExists(filepath.Join(ws.Path, ".agents")) {
-		r.AgentRules = append(r.AgentRules, ".agents/")
-	}
+	r.AgentRules = discoverWorkspaceRules(ws.Path)
+	r.AgentSkills = discoverWorkspaceSkills(ws.Path)
 	// The task names run_task can be called with. The tool description tells
 	// the model to look here, so an empty list here means the model has no way
 	// to learn the names.
@@ -504,6 +503,8 @@ Every action is scoped to workspaces the owner has registered and explicitly gra
 Read-only tools may run immediately. Writes, deletes, pushes and command execution may need the owner's per-call approval: when a call returns status "pending", tell the user to confirm it in the Cyrene Bridge panel and then call approval_status with the returned request_id. Do not retry the same call in a loop.
 
 When the user says "continue", "resume" or "接着上次", call workspace_status first to learn which workspaces and project names are valid, then read the project's handoff file before deciding what to do next.
+
+When workspace_status returns global_rules, follow them across all tasks. Before modifying a workspace, read any relevant project rules listed in agent_rules (AGENTS.md, GEMINI.md, RULES.md, .agents/rules/*.md) with read_file or read_project_files if not yet read in this session, and load matching agent_skills (SKILL.md) on demand.
 
 Refer to local files with full absolute paths in backticks, for example ` + "`D:\\path\\to\\file`" + `, and never use file:// links.
 
