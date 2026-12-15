@@ -98,7 +98,7 @@
     .island {
       pointer-events: auto;
       position: relative;
-      width: 316px;
+      width: 332px;
       max-width: calc(100vw - 32px);
       background: linear-gradient(145deg, rgba(12, 18, 36, 0.72), rgba(20, 29, 56, 0.78));
       backdrop-filter: blur(30px) saturate(210%);
@@ -152,14 +152,22 @@
         0 16px 46px rgba(239, 68, 68, 0.26),
         0 0 0 1px rgba(248, 113, 113, 0.32) inset;
     }
+    .island.has-mode {
+      width: 372px;
+    }
     .island.has-active {
-      width: 344px;
+      width: 368px;
       border-color: rgba(96, 165, 250, 0.55);
       box-shadow:
         0 14px 40px rgba(59, 130, 246, 0.22),
         0 0 0 1px rgba(96, 165, 250, 0.25) inset;
     }
-    .island.has-active.expanded {
+    .island.has-mode.has-active {
+      width: 404px;
+    }
+    .island.has-active.expanded,
+    .island.has-mode.expanded,
+    .island.has-mode.has-active.expanded {
       width: min(480px, calc(100vw - 32px));
     }
     .island.pop {
@@ -270,11 +278,13 @@
       border-radius: 999px;
       font-size: 9.5px;
       font-weight: 700;
-      letter-spacing: 0.04em;
+      letter-spacing: 0.02em;
+      font-variant-numeric: tabular-nums;
       color: #e0e7ff;
       background: linear-gradient(135deg, rgba(99, 102, 241, 0.55), rgba(14, 165, 233, 0.5));
       border: 1px solid rgba(165, 180, 252, 0.45);
       flex-shrink: 0;
+      white-space: nowrap;
     }
     .sota-pill.active { display: inline-flex; }
     .sota-pill.unattended {
@@ -290,6 +300,7 @@
       overflow: hidden;
       text-overflow: ellipsis;
       line-height: 1.25;
+      font-variant-numeric: tabular-nums;
     }
 
     .pill-actions {
@@ -336,7 +347,7 @@
       border: 1px solid rgba(148, 163, 184, 0.2);
       color: #e2e8f0;
       border-radius: 999px;
-      padding: 5px 11px;
+      padding: 4px 10px;
       font-size: 11px;
       font-weight: 500;
       white-space: nowrap;
@@ -1329,6 +1340,24 @@
     return `${(n / 1000).toFixed(1)}k`;
   }
 
+  function formatUnattendedLeft(untilUnix) {
+    const u = Number(untilUnix || 0);
+    if (!u) return "";
+    const sec = Math.floor(u - Date.now() / 1000);
+    if (sec <= 0) return "已到期";
+    if (sec < 60) return `${sec}s`;
+    const h = Math.floor(sec / 3600);
+    const m = Math.floor((sec % 3600) / 60);
+    return h > 0 ? `${h}h${String(m).padStart(2, "0")}m` : `${m}m`;
+  }
+
+  function formatElapsed(sec) {
+    const s = Math.max(0, Number(sec || 0));
+    if (s < 60) return `${s.toFixed(1)}s`;
+    const m = Math.floor(s / 60);
+    return `${m}m ${String(Math.floor(s % 60)).padStart(2, "0")}s`;
+  }
+
   function updateGeminiMetrics(isGenerating) {
     if (document.hidden) return false;
     const now = Date.now();
@@ -1395,7 +1424,8 @@
   }
 
   let idleMetricTick = 0;
-  let lastUnattendedMin = -1;
+  let lastUnattendedTick = -1;
+  let lastUnattendedExpireRefreshMs = 0;
   setInterval(() => {
     if (!currentState || document.hidden) return;
     applyIslandTheme(currentState, false);
@@ -1418,13 +1448,19 @@
     const execMode = currentState.status?.execution_mode || "";
     const uUntil = Number(currentState.status?.unattended_until || 0);
     if (execMode === "unattended" && uUntil > 0) {
-      const curMin = Math.floor(Math.max(0, uUntil - Date.now() / 1000) / 60);
-      if (curMin !== lastUnattendedMin) {
-        lastUnattendedMin = curMin;
+      const sec = Math.floor(uUntil - Date.now() / 1000);
+      const curTick = sec <= 0 ? 0 : sec < 60 ? sec : 60 + Math.floor(sec / 60);
+      if (curTick !== lastUnattendedTick) {
+        lastUnattendedTick = curTick;
         unattendedTickChanged = true;
       }
-    } else if (lastUnattendedMin !== -1) {
-      lastUnattendedMin = -1;
+      const nowMs = Date.now();
+      if (sec <= 0 && nowMs - lastUnattendedExpireRefreshMs >= 5000) {
+        lastUnattendedExpireRefreshMs = nowMs;
+        rpc({ type: "REFRESH" }).catch(() => {});
+      }
+    } else if (lastUnattendedTick !== -1) {
+      lastUnattendedTick = -1;
     }
     if (thinkingChanged || unattendedTickChanged || (metricsOn && metricsChanged && (geminiThinking || expanded))) {
       render();
@@ -1898,7 +1934,7 @@
       sota: Boolean(st.status?.sota_mode),
       mode: st.status?.execution_mode || "",
       until: Number(st.status?.unattended_until || 0),
-      uMin: st.status?.execution_mode === "unattended" && st.status?.unattended_until ? Math.floor(Math.max(0, Number(st.status.unattended_until) - Date.now() / 1000) / 60) : 0,
+      uLeft: st.status?.execution_mode === "unattended" ? formatUnattendedLeft(st.status?.unattended_until) : "",
       uStats: st.status?.unattended_stats ? [st.status.unattended_stats.commands, st.status.unattended_stats.fail_streak] : null,
       aprs: approvals.map((x) => [x.id, x.action, x.risk, x.command, x.diff]),
       jobs: runningJobs.map((j) => [j.id, j.command]),
@@ -2048,14 +2084,7 @@
       .join("");
 
     const execMode = st.status?.execution_mode || (st.status?.sota_mode ? "sota" : "standard");
-    const unattendedLeft = (() => {
-      const u = Number(st.status?.unattended_until || 0);
-      if (execMode !== "unattended" || !u) return "";
-      const sec = Math.max(0, Math.floor(u - Date.now() / 1000));
-      const h = Math.floor(sec / 3600);
-      const m = Math.floor((sec % 3600) / 60);
-      return h > 0 ? `${h}h${String(m).padStart(2, "0")}m` : `${m}m`;
-    })();
+    const unattendedLeft = execMode === "unattended" ? formatUnattendedLeft(st.status?.unattended_until) : "";
     const uStats = st.status?.unattended_stats;
     const uStatsText =
       execMode === "unattended" && uStats ? ` · 命令 ${uStats.commands}/${uStats.max_commands}` : "";
@@ -2091,10 +2120,10 @@
     if (metricsOn && geminiMetrics.turns > 0) {
       const rightText = geminiThinking
         ? geminiMetrics.liveTokPerSec > 0
-          ? `${geminiMetrics.liveGenSec.toFixed(1)}s · ~${geminiMetrics.liveTokPerSec} tok/s`
-          : `思考中 ${geminiMetrics.liveGenSec.toFixed(1)}s`
+          ? `${formatElapsed(geminiMetrics.liveGenSec)} · ~${geminiMetrics.liveTokPerSec} tok/s`
+          : `思考中 ${formatElapsed(geminiMetrics.liveGenSec)}`
         : geminiMetrics.lastGenTokPerSec > 0
-        ? `上轮 ~${geminiMetrics.lastGenTokPerSec} tok/s · ${geminiMetrics.lastGenSec.toFixed(1)}s`
+        ? `上轮 ~${geminiMetrics.lastGenTokPerSec} tok/s · ${formatElapsed(geminiMetrics.lastGenSec)}`
         : "本地估算";
       metricsHTML = `
         <div class="metrics-bar">
@@ -2184,8 +2213,8 @@
       title = geminiMetrics.liveTokPerSec > 0 ? "Gemini · 生成中" : "Gemini · 思考中";
       sub =
         geminiMetrics.liveTokPerSec > 0
-          ? `${geminiMetrics.liveGenSec.toFixed(1)}s · ~${geminiMetrics.liveTokPerSec} tok/s`
-          : `已耗时 ${geminiMetrics.liveGenSec.toFixed(1)}s`;
+          ? `${formatElapsed(geminiMetrics.liveGenSec)} · ~${geminiMetrics.liveTokPerSec} tok/s`
+          : `已耗时 ${formatElapsed(geminiMetrics.liveGenSec)}`;
       showEq = true;
     } else {
       dotClass = "ok";
@@ -2194,6 +2223,7 @@
 
     islandEl.classList.toggle("expanded", expanded);
     islandEl.classList.toggle("has-approval", approvals.length > 0);
+    islandEl.classList.toggle("has-mode", sotaOn && currentState.authenticated);
     islandEl.classList.toggle(
       "has-active",
       !approvals.length && (runningJobs.length > 0 || hasLiveActivity || (currentState.settings?.metricsEnabled !== false && geminiThinking))
@@ -2204,12 +2234,9 @@
     sotaPill.classList.toggle("active", sotaOn && currentState.authenticated);
     sotaPill.classList.toggle("unattended", execMode === "unattended" && currentState.authenticated);
     if (execMode === "unattended") {
-      const u = Number(currentState.status?.unattended_until || 0);
-      const sec = u ? Math.max(0, Math.floor(u - Date.now() / 1000)) : 0;
-      const h = Math.floor(sec / 3600);
-      const m = Math.floor((sec % 3600) / 60);
-      sotaPill.textContent = u ? `无人值守 · ${h > 0 ? `${h}h${String(m).padStart(2, "0")}m` : `${m}m`}` : "无人值守";
-      sotaPill.title = "无人值守模式";
+      const left = formatUnattendedLeft(currentState.status?.unattended_until);
+      sotaPill.textContent = left ? `无人 ${left}` : "无人值守";
+      sotaPill.title = left ? `无人值守模式（剩余 ${left}）` : "无人值守模式";
     } else {
       sotaPill.textContent = "SOTA";
       sotaPill.title = "SOTA 自治模式";

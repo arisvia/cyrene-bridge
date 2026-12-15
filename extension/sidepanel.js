@@ -556,6 +556,30 @@ function switchPermSubTab(name, focusWsId) {
   }
 }
 
+let activeOverviewSubTab = "ov-main";
+function switchOverviewSubTab(name) {
+  activeOverviewSubTab = name;
+  document.querySelectorAll("#overview-sub-seg .sub-seg-btn").forEach((b) => {
+    b.classList.toggle("active", b.getAttribute("data-subtab") === name);
+  });
+  document.querySelectorAll("#tab-overview .sub-pane").forEach((p) => {
+    p.classList.toggle("active", p.id === `sub-${name}`);
+  });
+}
+
+let activeJobsSubTab = "jobs-runs";
+function switchJobsSubTab(name) {
+  activeJobsSubTab = name;
+  document.querySelectorAll("#jobs-sub-seg .sub-seg-btn").forEach((b) => {
+    b.classList.toggle("active", b.getAttribute("data-subtab") === name);
+  });
+  document.querySelectorAll("#tab-jobs .sub-pane").forEach((p) => {
+    p.classList.toggle("active", p.id === `sub-${name}`);
+  });
+  if (name === "jobs-prefixes") loadPrefixes();
+  if (name === "jobs-tasks") loadTasks();
+}
+
 async function loadTrash() {
   const el = document.getElementById("trash-list");
   if (!el) return;
@@ -953,10 +977,10 @@ async function loadAudit() {
         (e) => `
         <div class="audit-row">
           <div class="audit-top">
-            <div style="display:flex;align-items:center;gap:6px;">
+            <div class="audit-left">
               <span class="pill-badge ${esc(e.outcome || "")}">${esc(e.outcome || "-")}</span>
-              <strong class="mono small">${esc(e.tool || e.action || "-")}</strong>
-              ${e.workspace_id ? `<span class="muted small">${esc(e.workspace_id)}</span>` : ""}
+              <strong class="mono audit-tool" title="${esc(e.tool || e.action || "-")}">${esc(e.tool || e.action || "-")}</strong>
+              ${e.workspace_id ? `<span class="audit-ws" title="${esc(e.workspace_id)}">${esc(e.workspace_id)}</span>` : ""}
             </div>
             <span class="audit-time">${fmtTime(e.at || e.created_at)}</span>
           </div>
@@ -1108,8 +1132,8 @@ function selectTab(idx, snapLens = true) {
   }
   if (changed && target === "audit") loadAudit();
   if (changed && target === "jobs") {
-    loadPrefixes();
-    loadTasks();
+    if (activeJobsSubTab === "jobs-prefixes") loadPrefixes();
+    if (activeJobsSubTab === "jobs-tasks") loadTasks();
   }
 }
 
@@ -1275,6 +1299,7 @@ document.getElementById("btn-save-url").addEventListener("click", () => {
 
 let selectedUnattendedTTL = 240;
 let unattendedTimer = null;
+let lastUnattendedExpireRefreshMs = 0;
 
 function getExecutionMode(status) {
   if (status?.execution_mode) return status.execution_mode;
@@ -1305,7 +1330,9 @@ function updateUnattendedCountdown() {
     return;
   }
   el.textContent = formatRemaining(until);
-  if (until * 1000 <= Date.now()) {
+  const nowMs = Date.now();
+  if (until * 1000 <= nowMs && nowMs - lastUnattendedExpireRefreshMs >= 3000) {
+    lastUnattendedExpireRefreshMs = nowMs;
     rpc({ type: "REFRESH" }).catch(() => {});
   }
 }
@@ -1478,10 +1505,20 @@ document.getElementById("add-ws-form").addEventListener("submit", async (e) => {
   }
 });
 
-// Permissions sub-tabs (Workspaces & Policies / Git / Env)
+// Overview, Permissions, and Jobs sub-tabs
+document.querySelectorAll("#overview-sub-seg .sub-seg-btn").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    switchOverviewSubTab(btn.getAttribute("data-subtab"));
+  });
+});
 document.querySelectorAll("#perm-sub-seg .sub-seg-btn").forEach((btn) => {
   btn.addEventListener("click", () => {
     switchPermSubTab(btn.getAttribute("data-subtab"));
+  });
+});
+document.querySelectorAll("#jobs-sub-seg .sub-seg-btn").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    switchJobsSubTab(btn.getAttribute("data-subtab"));
   });
 });
 
