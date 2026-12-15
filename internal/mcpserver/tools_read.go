@@ -194,7 +194,7 @@ func (s *Server) registerReadTools() {
 	mcp.AddTool(s.mcp, &mcp.Tool{
 		Name:  "read_handoff",
 		Title: "Read handoff",
-		Description: "Read the project's handoff note at .agent/handoff.md, which records current state and next steps for cross-session continuity. " +
+		Description: "Read the project's handoff note at .agents/handoff.md, which records current state and next steps for cross-session continuity. " +
 			"When the file does not exist, returns exists=false cleanly. Nothing is modified.",
 		Annotations: readOnlyAnnotations("Read handoff"),
 	}, s.handleReadHandoff)
@@ -498,7 +498,7 @@ type readHandoffInput struct {
 
 // handoffPath is where the handoff note lives, relative to the workspace root
 // (docs/HANDOFF.md).
-const handoffPath = ".agent/handoff.md"
+const handoffPath = ".agents/handoff.md"
 
 func (s *Server) handleReadHandoff(ctx context.Context, req *mcp.CallToolRequest, in readHandoffInput) (*mcp.CallToolResult, any, error) {
 	const tool = "read_handoff"
@@ -524,7 +524,7 @@ func (s *Server) handleReadHandoff(ctx context.Context, req *mcp.CallToolRequest
 				// appears in between is refused rather than overwritten.
 				"state":   fileState{Exists: false},
 				"message": "This project has no handoff note yet.",
-				"next_step": "Treat as a fresh session; create .agent/handoff.md with write_handoff when handing off.",
+				"next_step": "Treat as a fresh session; create .agents/handoff.md with write_handoff when handing off.",
 			}, false), nil, nil
 		}
 		s.audit(ctx, connID, in.Project, tool, "path="+handoffPath, "error")

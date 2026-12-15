@@ -185,7 +185,7 @@ func TestTheRulesAreInstalledIntoANewFile(t *testing.T) {
 		t.Errorf("out = %v, want added and created", out)
 	}
 	got := mustReadFile(t, rulesPath(h))
-	for _, want := range []string{"write_handoff", "read_handoff", ".agent/handoff.md", handoffRulesMarker} {
+	for _, want := range []string{"write_handoff", "read_handoff", ".agents/handoff.md", handoffRulesMarker} {
 		if !strings.Contains(got, want) {
 			t.Errorf("the installed rule does not mention %q", want)
 		}

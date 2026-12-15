@@ -102,7 +102,7 @@ func (s *Server) registerHandoffTools() {
 	mcp.AddTool(s.mcp, &mcp.Tool{
 		Name:  "write_handoff",
 		Title: "Write handoff",
-		Description: "Replace a project's handoff note at .agent/handoff.md with a fresh snapshot for the next session. " +
+		Description: "Replace a project's handoff note at .agents/handoff.md with a fresh snapshot for the next session. " +
 			"Follow any handoff format defined in global_rules or project rules. " +
 			"The owner confirms it in the Cyrene Bridge panel before it is written; when the result says status \"pending\", tell the user and call approval_status with the request_id.",
 		Annotations: writeAnnotations("Write handoff"),
@@ -482,7 +482,7 @@ func resolveHandoffForCreate(g *workspace.Guard) (string, error) {
 		created = true
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return "", fmt.Errorf("the .agent directory could not be created: %w", err)
+		return "", fmt.Errorf("the .agents directory could not be created: %w", err)
 	}
 	abs, err := resolveForCreate(g, handoffPath)
 	if err != nil {
@@ -509,7 +509,7 @@ func applyHandoffWrite(plan *writePlan) error {
 		return errSaveConflict
 	}
 	if err := os.MkdirAll(filepath.Dir(plan.Abs), 0o755); err != nil {
-		return fmt.Errorf("the .agent directory could not be created: %w", err)
+		return fmt.Errorf("the .agents directory could not be created: %w", err)
 	}
 	return applyWrite(plan)
 }

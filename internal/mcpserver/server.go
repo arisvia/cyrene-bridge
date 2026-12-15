@@ -431,7 +431,7 @@ func (s *Server) describeWorkspace(ctx context.Context, ws *store.Workspace, p s
 		ID:          ws.ID,
 		Path:        ws.Path,
 		Default:     ws.IsDefault,
-		HandoffFile: fileExists(filepath.Join(ws.Path, ".agent", "handoff.md")),
+		HandoffFile: fileExists(filepath.Join(ws.Path, ".agents", "handoff.md")),
 	}
 	for _, key := range []string{store.PermRead, store.PermWrite, store.PermDelete, store.PermPush, store.PermCommand} {
 		if d := p.Perm(key); d != store.DecisionDeny {

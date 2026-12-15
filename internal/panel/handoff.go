@@ -45,7 +45,7 @@ const handoffRules = handoffRulesMarker + `
 
 本项目可能在两个助手之间切换：Antigravity（额度用尽时）与 Gemini 网页端（经 Cyrene Bridge 的 MCP 工具访问本机）。
 
-- 交接文件是 ` + "`.agent/handoff.md`" + `（纳入 ` + "`.gitignore`" + `，不提交）。
+- 交接文件是 ` + "`.agents/handoff.md`" + `（纳入 ` + "`.gitignore`" + `，不提交）。
 - **收尾时更新**：仅在用户要求交接或切换会话时，调用 ` + "`write_handoff`" + ` 整体重写为当前快照。
 - **开工时先读**：新会话先调用 ` + "`workspace_status`" + ` 和 ` + "`read_handoff`" + ` 了解当前状态，再决定下一步；不要凭记忆或猜测。
 - 交接内容写给"没有上下文的另一个助手"：只留当前状态、必读指针、未决项与环境事实，不写对话过程。
