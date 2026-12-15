@@ -18,9 +18,10 @@ const (
 	sidEveryone       = "S-1-1-0"      // Everyone
 )
 
-// RestrictToCurrentUser removes inherited permissions from path and grants
-// only the current user and SYSTEM access (plus Administrators when running as
-// SYSTEM, such as under Windows Task Scheduler).
+// RestrictToCurrentUser disables ACL inheritance while preserving existing
+// explicit/owner ACEs, strips broad local groups (Users, Authenticated Users,
+// Everyone), and grants the current user and SYSTEM full control (plus
+// Administrators when running as SYSTEM, such as under Windows Task Scheduler).
 //
 // os.MkdirAll and os.WriteFile modes are ignored on Windows, so files and
 // directories created with 0o600/0o700 still inherit the parent ACL, which on
@@ -65,21 +66,26 @@ func currentPrincipal() string {
 }
 
 func buildIcaclsArgs(path, principal string, isDir bool) []string {
-	args := []string{path, "/inheritance:r", "/grant:r", principal + ":(F)"}
-	if strings.EqualFold(principal, "*"+sidSystem) || strings.EqualFold(principal, `NT AUTHORITY\SYSTEM`) {
-		args = append(args, "/grant:r", "*"+sidAdministrators+":(F)")
-	} else {
-		args = append(args, "/grant:r", "*"+sidSystem+":(F)")
-	}
-	// On a directory, /inheritance:r leaves the inherited ACEs behind as
-	// object-inheritable entries, so files created inside it would still grant
-	// BUILTIN\Users read access. /remove:g drops those principals outright.
+	perm := ":(F)"
 	if isDir {
-		args = append(args,
-			"/remove:g", "*"+sidUsers,
-			"/remove:g", "*"+sidAuthUsers,
-			"/remove:g", "*"+sidEveryone,
-		)
+		perm = ":(OI)(CI)(F)"
+	}
+	// /inheritance:d converts inherited ACEs (such as the interactive user who
+	// owns the data directory) into explicit ACEs instead of wiping them like
+	// /inheritance:r does. Broad groups are then stripped explicitly, so running
+	// under NT AUTHORITY\SYSTEM never locks the desktop user out of the data dir.
+	args := []string{
+		path,
+		"/inheritance:d",
+		"/remove:g", "*" + sidUsers,
+		"/remove:g", "*" + sidAuthUsers,
+		"/remove:g", "*" + sidEveryone,
+		"/grant:r", principal + perm,
+	}
+	if strings.EqualFold(principal, "*"+sidSystem) || strings.EqualFold(principal, `NT AUTHORITY\SYSTEM`) {
+		args = append(args, "/grant:r", "*"+sidAdministrators+perm)
+	} else {
+		args = append(args, "/grant:r", "*"+sidSystem+perm)
 	}
 	return args
 }
