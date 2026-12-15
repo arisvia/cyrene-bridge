@@ -68,20 +68,16 @@ node --check extension/background.js extension/content.js extension/sidepanel.js
 SELFTEST_PANEL_PASSWORD='<密码>' node scripts/m1-selftest.mjs
 ```
 
-## 里程碑与文档
-
-M1–M5 全部实现并通过多轮安全与正确性审查，详见 `docs/`：
+## 文档
 
 | 文件 | 内容 |
 |---|---|
 | [CHANGELOG.md](CHANGELOG.md) | 版本变更记录 |
-| [docs/PLAN.md](docs/PLAN.md) | 目标、非目标、架构与合规边界 |
 | [docs/PROTOCOL.md](docs/PROTOCOL.md) | Gemini 侧协议约束与 OAuth 授权服务器设计 |
 | [docs/TOOLS.md](docs/TOOLS.md) | MCP 工具清单、注解与审批映射 |
 | [docs/SECURITY.md](docs/SECURITY.md) | 威胁模型、策略引擎、审批流程与命令风险分级 |
 | [docs/DATA.md](docs/DATA.md) | SQLite Schema、配置项与目录布局 |
 | [docs/HANDOFF.md](docs/HANDOFF.md) | 跨会话交接约定（`.agents/handoff.md`） |
-| [docs/REVIEW.md](docs/REVIEW.md) | 历次安全与正确性审查记录 |
 
 ## License
 
