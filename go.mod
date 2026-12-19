@@ -5,8 +5,8 @@ go 1.27.4
 require (
 	github.com/gen2brain/beeep v0.12.0
 	github.com/modelcontextprotocol/go-sdk v1.9.1
-	golang.org/x/crypto v0.60.0
-	golang.org/x/sys v0.50.0
+	golang.org/x/crypto v0.62.0
+	golang.org/x/sys v0.51.0
 	modernc.org/sqlite v1.64.0
 )
 
